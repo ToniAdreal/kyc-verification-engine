@@ -85,8 +85,18 @@ export class Watchlist {
 
   /** Hot-reload the list; every screening result records the version used. */
   load(entries: WatchlistEntry[], version: string): void {
+    const seen = new Set<string>();
+    for (const e of entries) {
+      if (seen.has(e.id)) throw new Error(`duplicate watchlist entry id ${e.id}`);
+      seen.add(e.id);
+    }
     this.entries = entries.map((e) => ({ ...e, aliases: e.aliases ? [...e.aliases] : undefined }));
     this.version = version;
+  }
+
+  /** Deep-copied entry snapshot, for version diffing / re-screening. */
+  snapshotEntries(): WatchlistEntry[] {
+    return this.entries.map((e) => ({ ...e, aliases: e.aliases ? [...e.aliases] : undefined }));
   }
 
   get size(): number {

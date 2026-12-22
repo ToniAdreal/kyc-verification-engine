@@ -15,6 +15,8 @@ export interface DecisionWebhook {
   occurredAt: string;
   riskBand: string;
   reasonCodes: string[];
+  /** Watchlist version behind a monitoring decision, when applicable. */
+  listVersion?: string;
   idempotencyKey: string;
 }
 
@@ -25,8 +27,12 @@ export interface SignedWebhook {
   headers: Record<string, string>;
 }
 
-export function idempotencyKeyFor(caseId: string, decisionVersion: number): string {
-  return createHash("sha256").update(`${caseId}:${decisionVersion}`).digest("hex").slice(0, 32);
+export function idempotencyKeyFor(caseId: string, decisionVersion: number, listVersion?: string): string {
+  // Monitoring decisions fold the watchlist version into the key, so the
+  // same case reopened by two different list versions never dedupes
+  // against itself, while redelivery of one version's decision does.
+  const material = listVersion ? `${caseId}:${decisionVersion}:${listVersion}` : `${caseId}:${decisionVersion}`;
+  return createHash("sha256").update(material).digest("hex").slice(0, 32);
 }
 
 export function signDecisionWebhook(
@@ -35,7 +41,7 @@ export function signDecisionWebhook(
 ): SignedWebhook {
   const payload: DecisionWebhook = {
     ...input,
-    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion),
+    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion, input.listVersion),
   };
   const body = JSON.stringify(payload);
   const signature = createHmac("sha256", secret).update(body).digest("hex");

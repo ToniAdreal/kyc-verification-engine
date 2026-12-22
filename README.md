@@ -3,7 +3,8 @@
 A zero-runtime-dependency TypeScript engine for KYC / identity-verification
 workflows: document authenticity checks, sanctions & PEP name screening,
 weighted risk scoring, a case state machine with manual review and SLA
-tracking, a tamper-evident audit trail, and HMAC-signed decision webhooks.
+tracking, ongoing-monitoring watchlist re-screening, a tamper-evident
+audit trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
 engineering: the same checks a fintech onboarding pipeline runs before an
@@ -30,6 +31,17 @@ account is approved.
   `POSSIBLE_DUPLICATE_PERSON` / `VELOCITY_HIGH`) that feeds risk scoring;
   a reviewer-confirmed legitimate reapplication resolves the cluster and
   is written to the audit log.
+- **Ongoing monitoring** — watchlist versions are diffed by entry id
+  (added / removed / changed); on a list update the approved book is
+  delta re-screened against only the added/changed entries, deriving
+  each case's resulting hit set from its recorded hits (provably equal
+  to a full re-screen, pinned by an equivalence test). A new hit
+  reopens the case (`APPROVED → REVIEW_REQUIRED`) with audit entries
+  and a signed `kyc.review_required` webhook whose idempotency key
+  folds in the list version. A hit cleared by a later list version is
+  recorded but never auto-restores the case; a reviewer confirms
+  restoration explicitly, also audited. Reusing a version string for
+  different content fails closed.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -51,7 +63,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 52 behavior tests
+npm test        # 64 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -83,6 +95,24 @@ const again = engine.verify(sameApplicant, later);
 engine.markLegitimateReapplication(again.case.id, "reviewer-7"); // audited; cluster resolved
 ```
 
+When the watchlist updates, the approved book is re-screened against
+the delta (ongoing monitoring):
+
+```ts
+const report = engine.updateWatchlistAndRescreen(
+  [...SAMPLE_WATCHLIST, { id: "SMP-101", name: "Anna Maria Eriksson",
+                          category: "sanctions", program: "SAMPLE" }],
+  "sample-v2",
+);
+// report.reopenedCaseCount: 1 — the approved case is now REVIEW_REQUIRED
+// report.webhooks[0]: signed kyc.review_required, listVersion "sample-v2",
+//   idempotency key derived from case + decision version + list version
+
+engine.updateWatchlistAndRescreen(SAMPLE_WATCHLIST, "sample-v3");
+// hit cleared and recorded, but the case stays REVIEW_REQUIRED:
+engine.confirmRescreenRestore(caseId, "reviewer-7"); // audited; back to APPROVED
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -94,6 +124,12 @@ engine.markLegitimateReapplication(again.case.id, "reviewer-7"); // audited; clu
 - MRZ check digits prove the printed data is internally consistent, not
   that the physical document is genuine; chip (eMRTD) authentication and
   document-forensics checks are out of scope.
+- Ongoing monitoring re-screens against **local, versioned sample
+  lists**; it is the diffing / delta re-screening / case-reopening
+  machinery, not a real sanctions-list subscription feed. Delta
+  equivalence assumes each case's recorded hits came from the previous
+  list version at the same threshold; a stale record falls back to a
+  full screen for that case.
 - Duplicate detection is hash equality over document fingerprints plus
   rule-based name normalization, not biometric deduplication; the index
   is in-memory and bounded (retention + max entries), so a restart
@@ -103,10 +139,13 @@ engine.markLegitimateReapplication(again.case.id, "reviewer-7"); // audited; clu
 
 ## Tests
 
-52 behavior tests cover MRZ/ID check-digit verification and tamper
+64 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
-resolution, and no-plaintext-fingerprint storage), screening
+resolution, and no-plaintext-fingerprint storage), watchlist version
+diffing and delta re-screening (full-screen equivalence, case reopening,
+version-keyed webhook idempotency, cleared-hit non-auto-restore and
+reviewer-confirmed restoration), screening
 hits/aliases/transliteration, risk-band boundaries,
 state-machine legality, review-queue SLA behavior, audit-chain tamper
 detection and replay, webhook signing/idempotency, liveness protocol

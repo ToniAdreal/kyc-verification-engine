@@ -10,7 +10,15 @@ import { CaseStore, type KycCase } from "./case.js";
 import { ageInYears } from "./idcard.js";
 import { daysUntilExpiry, expandMrzDate, isDocumentExpired, parseTd3Mrz } from "./mrz.js";
 import { assessRisk, type RiskAssessment } from "./risk.js";
-import { Watchlist, nameSimilarity, type ScreeningResult } from "./screening.js";
+import { Watchlist, nameSimilarity, type ScreeningResult, type WatchlistEntry } from "./screening.js";
+import {
+  deltaRescreen,
+  diffWatchlists,
+  makeWatchlistVersion,
+  screenAgainstVersion,
+  type RescreenCaseResult,
+  type WatchlistDiff,
+} from "./monitoring.js";
 import { signDecisionWebhook, type DecisionEvent, type SignedWebhook } from "./webhook.js";
 import { DuplicateIndex, type DuplicateIndexOptions, type DuplicateReport } from "./duplicates.js";
 
@@ -29,6 +37,25 @@ export interface VerificationOutcome {
   duplicates: DuplicateReport;
   risk: RiskAssessment;
   webhook: SignedWebhook;
+}
+
+export interface WatchlistRescreenReport {
+  fromVersion: string;
+  toVersion: string;
+  diff: WatchlistDiff;
+  /** Approved cases delta re-screened against added/changed entries. */
+  screenedCaseCount: number;
+  /** Approved + monitoring-reopened cases considered in total. */
+  monitoredCaseCount: number;
+  /** Cases whose recorded screening version was stale and fell back to a full screen. */
+  fullRescreenCaseCount: number;
+  newHitCaseCount: number;
+  reopenedCaseCount: number;
+  clearedCaseCount: number;
+  durationMs: number;
+  results: RescreenCaseResult[];
+  /** Signed kyc.review_required webhooks for reopened / newly-hit cases. */
+  webhooks: SignedWebhook[];
 }
 
 export class KycEngine {
@@ -57,6 +84,199 @@ export class KycEngine {
       this.audit.append(caseId, "duplicate_resolved", { reviewer }, now);
     }
     return resolved;
+  }
+
+  private emitDecision(
+    caseId: string,
+    event: DecisionEvent,
+    riskBand: string,
+    reasonCodes: string[],
+    now: Date,
+    listVersion?: string,
+  ): SignedWebhook {
+    const version = (this.decisionVersions.get(caseId) ?? 0) + 1;
+    this.decisionVersions.set(caseId, version);
+    const webhook = signDecisionWebhook(this.webhookSecret, {
+      event,
+      caseId,
+      decisionVersion: version,
+      occurredAt: now.toISOString(),
+      riskBand,
+      reasonCodes,
+      ...(listVersion ? { listVersion } : {}),
+    });
+    this.audit.append(caseId, "webhook_signed", { event, idempotencyKey: webhook.payload.idempotencyKey }, now);
+    return webhook;
+  }
+
+  /**
+   * Ongoing monitoring: install a new watchlist version and delta
+   * re-screen the approved book against its added/changed entries.
+   * A new hit reopens the case (APPROVED -> REVIEW_REQUIRED), writes
+   * audit entries, and emits a signed kyc.review_required webhook whose
+   * idempotency key folds in the list version. A hit cleared by an
+   * entry removal/change is recorded but never auto-restores a reopened
+   * case; see confirmRescreenRestore. Re-running the identical version
+   * is a no-op report with zero new hits; reusing a version string for
+   * different content fails closed and leaves the list untouched.
+   */
+  updateWatchlistAndRescreen(
+    entries: readonly WatchlistEntry[],
+    version: string,
+    now = new Date(),
+  ): WatchlistRescreenReport {
+    const started = performance.now();
+    const prev = makeWatchlistVersion(this.watchlist.snapshotEntries(), this.watchlist.version);
+    const next = makeWatchlistVersion(entries, version);
+    const diff = diffWatchlists(prev, next);
+    const diffSize = diff.added.length + diff.removed.length + diff.changed.length;
+    if (version === prev.version && diffSize > 0) {
+      throw new Error(
+        `watchlist version ${version} already loaded with different content; refusing to reuse the version string`,
+      );
+    }
+
+    const monitored = this.cases
+      .all()
+      .filter((c) => c.state === "APPROVED" || c.state === "REVIEW_REQUIRED");
+    const approved = monitored.filter((c) => c.state === "APPROVED");
+
+    // Delta path is only valid when the case's recorded hits came from
+    // the version being diffed from. A stale record (list hot-reloaded
+    // outside the engine) falls back to a full screen for that case.
+    const deltaSubjects = monitored.filter((c) => c.screeningListVersion === prev.version);
+    const staleSubjects = monitored.filter((c) => c.screeningListVersion !== prev.version);
+    const delta = deltaRescreen(
+      deltaSubjects.map((c) => ({
+        caseId: c.id,
+        name: c.screenedName ?? c.applicantName,
+        previousHitEntryIds: c.screeningHitEntryIds,
+      })),
+      prev,
+      next,
+    );
+    const results: RescreenCaseResult[] = [...delta.results];
+    for (const c of staleSubjects) {
+      const hits = screenAgainstVersion(c.screenedName ?? c.applicantName, next);
+      const resulting = hits.map((h) => h.entryId);
+      results.push({
+        caseId: c.id,
+        deltaHits: hits,
+        newHitEntryIds: resulting.filter((id) => !c.screeningHitEntryIds.includes(id)),
+        clearedHitEntryIds: c.screeningHitEntryIds.filter((id) => !resulting.includes(id)),
+        resultingHitEntryIds: resulting,
+      });
+    }
+    results.sort((a, b) => a.caseId.localeCompare(b.caseId, undefined, { numeric: true }));
+
+    this.watchlist.load(next.entries.map((e) => ({ ...e })), next.version);
+
+    const webhooks: SignedWebhook[] = [];
+    let reopenedCaseCount = 0;
+    for (const result of results) {
+      const c = this.cases.get(result.caseId);
+      const wasApproved = c.state === "APPROVED";
+      const cleared =
+        result.resultingHitEntryIds.length === 0
+          ? [...new Set([...c.clearedHitEntryIds, ...result.clearedHitEntryIds])]
+          : [];
+      this.cases.recordScreening(c.id, {
+        screenedName: c.screenedName ?? c.applicantName,
+        hitEntryIds: result.resultingHitEntryIds,
+        listVersion: next.version,
+        clearedHitEntryIds: cleared,
+      });
+      this.audit.append(
+        c.id,
+        "watchlist_rescreened",
+        {
+          fromVersion: prev.version,
+          toVersion: next.version,
+          newHitEntryIds: result.newHitEntryIds,
+          clearedHitEntryIds: result.clearedHitEntryIds,
+          resultingHitEntryIds: result.resultingHitEntryIds,
+        },
+        now,
+      );
+      if (result.newHitEntryIds.length > 0 && (wasApproved || c.state === "REVIEW_REQUIRED")) {
+        if (wasApproved) {
+          this.cases.transition(c.id, "REVIEW_REQUIRED", {
+            reason: `ongoing monitoring: new hit under watchlist ${next.version} (${result.newHitEntryIds.join(", ")})`,
+            now,
+          });
+          reopenedCaseCount++;
+          this.duplicates.updateState(c.id, "REVIEW_REQUIRED");
+        }
+        const topScore = Math.max(0, ...result.deltaHits.map((h) => h.score));
+        webhooks.push(
+          this.emitDecision(
+            c.id,
+            "kyc.review_required",
+            topScore >= 0.95 ? "high" : "medium",
+            [topScore >= 0.95 ? "SCREENING_HIT_HIGH" : "SCREENING_HIT_MEDIUM"],
+            now,
+            next.version,
+          ),
+        );
+      }
+    }
+
+    return {
+      fromVersion: prev.version,
+      toVersion: next.version,
+      diff,
+      screenedCaseCount: approved.length,
+      monitoredCaseCount: monitored.length,
+      fullRescreenCaseCount: staleSubjects.length,
+      newHitCaseCount: results.filter((r) => r.newHitEntryIds.length > 0).length,
+      reopenedCaseCount,
+      clearedCaseCount: results.filter((r) => r.clearedHitEntryIds.length > 0).length,
+      durationMs: performance.now() - started,
+      results,
+      webhooks,
+    };
+  }
+
+  /**
+   * Reviewer-confirmed restoration of a monitoring-reopened case whose
+   * hits were cleared by a later list version. Refused while any hit
+   * remains or when nothing was ever cleared; the confirmation, the
+   * reviewer, and the cleared entry ids are written to the audit log
+   * and a signed kyc.approved webhook (keyed by the current list
+   * version) is returned.
+   */
+  confirmRescreenRestore(caseId: string, reviewer: string, now = new Date()): SignedWebhook {
+    const c = this.cases.get(caseId);
+    if (c.state !== "REVIEW_REQUIRED") {
+      throw new Error(`case ${caseId} is ${c.state}, not REVIEW_REQUIRED; nothing to restore`);
+    }
+    if (c.screeningHitEntryIds.length > 0) {
+      throw new Error(
+        `case ${caseId} still has screening hits (${c.screeningHitEntryIds.join(", ")}); restore refused`,
+      );
+    }
+    if (c.clearedHitEntryIds.length === 0) {
+      throw new Error(`case ${caseId} has no cleared hits on record; restore refused`);
+    }
+    const cleared = [...c.clearedHitEntryIds];
+    this.cases.transition(caseId, "APPROVED", {
+      reason: `ongoing monitoring: hits cleared under watchlist ${this.watchlist.version}, restore confirmed by ${reviewer}`,
+      now,
+    });
+    this.cases.recordScreening(caseId, {
+      screenedName: c.screenedName ?? c.applicantName,
+      hitEntryIds: [],
+      listVersion: this.watchlist.version,
+      clearedHitEntryIds: [],
+    });
+    this.duplicates.updateState(caseId, "APPROVED");
+    this.audit.append(
+      caseId,
+      "rescreen_restore_confirmed",
+      { reviewer, clearedHitEntryIds: cleared, listVersion: this.watchlist.version },
+      now,
+    );
+    return this.emitDecision(caseId, "kyc.approved", "low", [], now, this.watchlist.version);
   }
 
   verify(input: ApplicantInput, now = new Date()): VerificationOutcome {
@@ -88,6 +308,12 @@ export class KycEngine {
       { listVersion: screening.listVersion, hits: screening.hits.map((h) => h.entryId) },
       now,
     );
+
+    this.cases.recordScreening(kycCase.id, {
+      screenedName: docName,
+      hitEntryIds: screening.hits.map((h) => h.entryId),
+      listVersion: screening.listVersion,
+    });
 
     const dobIso = birthDate.toISOString().slice(0, 10);
 

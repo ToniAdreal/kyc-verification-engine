@@ -38,3 +38,23 @@ const again = engine.verify(
 console.log("reapplication:", again.case.id, "state:", again.case.state,
   "signals:", again.duplicates.signals.map((s) => s.code),
   "matched:", again.duplicates.signals.flatMap((s) => s.matchedCaseIds));
+
+// Ongoing monitoring: a watchlist update naming the approved customer
+// delta re-screens the approved book and reopens the case.
+const v2 = engine.updateWatchlistAndRescreen(
+  [...SAMPLE_WATCHLIST, { id: "SMP-101", name: "Anna Maria Eriksson", category: "sanctions", program: "SAMPLE" }],
+  "sample-v2",
+  now,
+);
+console.log("watchlist sample-v2: reopened", v2.reopenedCaseCount,
+  "case state:", engine.cases.get(outcome.case.id).state,
+  "webhook:", v2.webhooks[0]?.payload.event, "list:", v2.webhooks[0]?.payload.listVersion);
+
+// The entry is removed in sample-v3: the hit clears but the case is not
+// auto-restored; a reviewer confirms restoration explicitly.
+const v3 = engine.updateWatchlistAndRescreen(SAMPLE_WATCHLIST, "sample-v3", now);
+console.log("watchlist sample-v3: cleared", v3.clearedCaseCount,
+  "case state:", engine.cases.get(outcome.case.id).state, "(not auto-restored)");
+const restored = engine.confirmRescreenRestore(outcome.case.id, "reviewer-7", now);
+console.log("restore confirmed:", engine.cases.get(outcome.case.id).state,
+  "webhook:", restored.payload.event, "audit chain valid:", engine.audit.verifyChain());
