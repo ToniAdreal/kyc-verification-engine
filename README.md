@@ -5,8 +5,9 @@ workflows: document authenticity checks, sanctions & PEP name screening,
 weighted risk scoring, a case state machine with manual review and SLA
 tracking, ongoing-monitoring watchlist re-screening, KYB business
 verification with beneficial-ownership (UBO) aggregation, risk-tiered
-periodic re-KYC refresh with stale-verification blocking, a
-tamper-evident audit trail, and HMAC-signed decision webhooks.
+periodic re-KYC refresh with stale-verification blocking, rule-based
+transaction monitoring with linked alert cases, a tamper-evident audit
+trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
 engineering: the same checks a fintech onboarding pipeline runs before an
@@ -74,6 +75,21 @@ account is approved.
   no direct `REFRESH_DUE → APPROVED` edge to renew without
   re-verification. Business cases refresh the same way via
   `refreshBusinessCase`.
+- **Transaction monitoring (AML)** — post-onboarding transactions
+  (integer minor units, currency, direction, counterparty flags) are
+  evaluated against four deterministic rules: velocity (sliding-window
+  count/aggregate, exactly-at-threshold fires), structuring (multiple
+  transactions in the near-threshold band below a reporting threshold
+  whose window aggregate exceeds it), dormant-burst (large transaction
+  after a long inactivity gap), and high-risk counterparty (flag hits a
+  configured category). Every hit opens a linked alert case in the same
+  manual-review queue and hash-chained audit trail; repeat hits for the
+  same customer + rule inside the dedupe window merge into the open
+  alert. Reviewers dispose alerts as confirmed-suspicious or
+  false-positive with outcome-matched reason codes (both audited; a
+  cleared alert grants no verification validity), and
+  `txMonitoringReport` counts per-rule hits, disposition rate, and mean
+  disposition time. Malformed transactions fail closed.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -95,7 +111,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 98 behavior tests
+npm test        # 120 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -195,6 +211,34 @@ const refreshed = engine.refreshCase(caseId, applicantInput, dueDate);
 //   stale / refreshed / escalated and "low->medium" risk migrations.
 ```
 
+Post-onboarding activity is monitored for structuring and friends:
+
+```ts
+// Sample policy defaults: $10,000 reporting threshold, 80% near-threshold
+// band, >= 3 splits in 24h aggregating over the threshold. Inject your
+// own via new KycEngine(wl, secret, { txMonitoring: { ... } }).
+for (let i = 0; i < 3; i++) {
+  const res = engine.ingestTransaction({
+    customerId: caseId,
+    amountMinor: 950_000, // $9,500 — just below the reporting threshold
+    currency: "USD",
+    direction: "debit",
+    occurredAt: new Date(Date.UTC(2014, 0, 2, i * 2)),
+  });
+  // res.hits: VELOCITY on each (sample $5,000/hour aggregate), and on the
+  // third also STRUCTURING (3 x $9,500 = $28,500 aggregate) opening an
+  // alert case in MANUAL_REVIEW; repeat velocity hits merge into one alert.
+}
+
+engine.disposeTxAlert(alertId, "CONFIRMED_SUSPICIOUS",
+  "STRUCTURING_CONFIRMED", "reviewer-7", now);
+// alert case REJECTED, disposition + reason code in the audit chain.
+// FALSE_POSITIVE clears the case instead, granting no validity window.
+engine.txMonitoringReport(now);
+// { ruleHits: { VELOCITY: {hits, alerts}, STRUCTURING: {...}, ... },
+//   dispositionRate, meanDispositionMs, openAlerts, ... }
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -222,6 +266,15 @@ const refreshed = engine.refreshCase(caseId, applicantInput, dueDate);
   (`tickRefresh(now)`), not a real timer or cron, and the default
   36/12/6-month tiers are a sample risk-based policy, not a
   regulatory prescription; inject your own `refreshPolicy`.
+- Transaction monitoring is **rule-based threshold surveillance, not
+  an ML model**: velocity / structuring / dormant-burst /
+  high-risk-counterparty rules over caller-supplied transaction events,
+  with sample default thresholds (e.g. a $10,000 reporting threshold)
+  that are configuration, not a regulatory prescription. Counterparty
+  flags are taken as supplied by upstream screening; there is no
+  sanctions-list lookup or payment-rail integration behind them, and
+  window aggregates only sum same-currency, same-direction
+  transactions held in memory.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -231,7 +284,7 @@ const refreshed = engine.refreshCase(caseId, applicantInput, dueDate);
 
 ## Tests
 
-98 behavior tests cover MRZ/ID check-digit verification and tamper
+120 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -252,7 +305,14 @@ refresh renewal without self-duplicate signals, risk-escalation
 routing to manual review including high-risk refreshes, KYB refresh
 with stale-UBO blocking and fail-closed malformed submissions,
 watchlist hits landing while refresh is due, and monitoring-restore
-window preservation), and full engine flows (approve / review /
-reject).
+window preservation), transaction monitoring (velocity count/amount
+threshold-exact and window-edge cases, structuring band edges and
+aggregate-exact non-firing with integer minor-unit aggregation,
+dormant-burst gap/amount boundaries and first-activity non-firing,
+high-risk counterparty categories, alert dedupe merging and
+post-window reopening, both disposition paths with reason-code audit
+and no validity granted on clear, disposition-rate / mean-disposition
+reporting, fail-closed malformed transactions and policy), and full
+engine flows (approve / review / reject).
 
 MIT

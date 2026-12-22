@@ -123,3 +123,34 @@ console.log("refresh re-verification:", refreshed.case.id, "state:", refreshed.c
   "escalated:", refreshed.refresh?.escalated, "renewed:", refreshed.refresh?.renewed,
   "migrations:", engine.refreshReport(dueAt).riskMigrations,
   "audit chain valid:", engine.audit.verifyChain());
+
+// Transaction monitoring: three $9,500 debits inside a day, each just
+// below the sample $10,000 reporting threshold. The third completes the
+// structuring pattern (aggregate $28,500) and opens an alert case; a
+// reviewer disposition closes it with an audited reason code.
+let structuringAlertId = "";
+for (let i = 0; i < 3; i++) {
+  const res = engine.ingestTransaction({
+    customerId: outcome.case.id,
+    amountMinor: 950_000,
+    currency: "USD",
+    direction: "debit",
+    occurredAt: new Date(Date.UTC(2014, 0, 2, i * 2)),
+  });
+  for (const hit of res.hits) {
+    console.log("tx monitor hit:", hit.rule, "alert:", hit.alert.id,
+      "case:", hit.alert.caseId, "merged:", hit.merged);
+    if (hit.rule === "STRUCTURING") structuringAlertId = hit.alert.id;
+  }
+}
+const disposed = engine.disposeTxAlert(
+  structuringAlertId,
+  "CONFIRMED_SUSPICIOUS",
+  "STRUCTURING_CONFIRMED",
+  "reviewer-7",
+  new Date(Date.UTC(2014, 0, 3)),
+);
+console.log("alert disposed:", disposed.id, disposed.status,
+  "case state:", engine.cases.get(disposed.caseId).state,
+  "report:", engine.txMonitoringReport(new Date(Date.UTC(2014, 0, 3))),
+  "audit chain valid:", engine.audit.verifyChain());

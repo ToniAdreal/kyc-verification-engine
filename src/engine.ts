@@ -38,6 +38,16 @@ import {
 import { signDecisionWebhook, type DecisionEvent, type SignedWebhook } from "./webhook.js";
 import { DuplicateIndex, type DuplicateIndexOptions, type DuplicateReport } from "./duplicates.js";
 import {
+  TransactionMonitor,
+  type AlertDispositionOutcome,
+  type AlertDispositionReason,
+  type TransactionEventInput,
+  type TxAlert,
+  type TxIngestResult,
+  type TxMonitoringPolicyInput,
+  type TxMonitoringReport,
+} from "./txmonitoring.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -151,6 +161,8 @@ export class KycEngine {
   readonly audit = new AuditLog();
   readonly cases: CaseStore;
   readonly duplicates: DuplicateIndex;
+  /** Rule-based transaction monitoring over post-onboarding activity. */
+  readonly txMonitor: TransactionMonitor;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
   private escalatedCaseCount = 0;
@@ -164,10 +176,13 @@ export class KycEngine {
       duplicates?: DuplicateIndexOptions;
       /** Risk-tiered validity windows; partial merges over the defaults. */
       refreshPolicy?: Partial<RefreshPolicy>;
+      /** Transaction-monitoring thresholds; partial merges over sample defaults. */
+      txMonitoring?: TxMonitoringPolicyInput;
     } = {},
   ) {
     this.cases = new CaseStore(this.audit, opts.reviewSlaMs, opts.refreshPolicy);
     this.duplicates = new DuplicateIndex(opts.duplicates);
+    this.txMonitor = new TransactionMonitor(this.cases, this.audit, opts.txMonitoring);
   }
 
   /**
@@ -181,6 +196,31 @@ export class KycEngine {
       this.audit.append(caseId, "duplicate_resolved", { reviewer }, now);
     }
     return resolved;
+  }
+
+  /**
+   * Ingest one post-onboarding transaction into transaction
+   * monitoring. Rule hits open (or merge into) alert review cases in
+   * the shared case store / audit chain. Malformed input fails closed.
+   */
+  ingestTransaction(input: TransactionEventInput): TxIngestResult {
+    return this.txMonitor.ingest(input);
+  }
+
+  /** Dispose an open transaction-monitoring alert with a reason code (audited). */
+  disposeTxAlert(
+    alertId: string,
+    outcome: AlertDispositionOutcome,
+    reasonCode: AlertDispositionReason,
+    reviewer: string,
+    now = new Date(),
+  ): TxAlert {
+    return this.txMonitor.disposeAlert(alertId, outcome, reasonCode, reviewer, now);
+  }
+
+  /** Transaction-monitoring book: per-rule hits, disposition rate, mean disposition time. */
+  txMonitoringReport(now = new Date()): TxMonitoringReport {
+    return this.txMonitor.report(now);
   }
 
   /**
@@ -432,7 +472,9 @@ export class KycEngine {
     const monitored = this.cases
       .all()
       .filter(
-        (c) => c.state === "APPROVED" || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE",
+        (c) =>
+          c.kind !== "alert" &&
+          (c.state === "APPROVED" || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE"),
       );
     const approved = monitored.filter((c) => c.state === "APPROVED");
 

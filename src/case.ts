@@ -55,8 +55,12 @@ export class IllegalTransitionError extends Error {
 
 export interface KycCase {
   id: string;
-  /** Individual KYC vs KYB business case; refresh paths differ by kind. */
-  kind: "individual" | "business";
+  /**
+   * Individual KYC vs KYB business vs transaction-monitoring alert
+   * case; refresh paths differ by kind and alert cases never carry a
+   * verification validity window.
+   */
+  kind: "individual" | "business" | "alert";
   applicantName: string;
   state: CaseState;
   createdAt: Date;
@@ -96,7 +100,7 @@ export class CaseStore {
     this.refreshPolicy = resolveRefreshPolicy(refreshPolicy);
   }
 
-  create(applicantName: string, now = new Date(), kind: "individual" | "business" = "individual"): KycCase {
+  create(applicantName: string, now = new Date(), kind: "individual" | "business" | "alert" = "individual"): KycCase {
     const id = `case_${++this.counter}`;
     const c: KycCase = {
       id,
@@ -136,7 +140,7 @@ export class CaseStore {
       c.enteredReviewAt = now;
     }
     if (to === "APPROVED" || to === "REJECTED") c.decisionReason = opts.reason ?? null;
-    if (to === "APPROVED" && from !== "REVIEW_REQUIRED") {
+    if (to === "APPROVED" && from !== "REVIEW_REQUIRED" && c.kind !== "alert") {
       // Grant a fresh validity window at the band this approval carries
       // (recorded risk; "low" when a bare CaseStore approval has none).
       // REVIEW_REQUIRED -> APPROVED is a monitoring restore, not a fresh
