@@ -4,7 +4,8 @@ A zero-runtime-dependency TypeScript engine for KYC / identity-verification
 workflows: document authenticity checks, sanctions & PEP name screening,
 weighted risk scoring, a case state machine with manual review and SLA
 tracking, ongoing-monitoring watchlist re-screening, KYB business
-verification with beneficial-ownership (UBO) aggregation, a
+verification with beneficial-ownership (UBO) aggregation, risk-tiered
+periodic re-KYC refresh with stale-verification blocking, a
 tamper-evident audit trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -53,6 +54,26 @@ account is approved.
   (`UBO_UNVERIFIED`); KYB reason codes (`DIRECTOR_SCREENING_HIT`,
   `COMPANY_TOO_NEW`, `NO_UBO_IDENTIFIED`, …) feed the same risk bands,
   case state machine, audit chain, and signed decision webhooks.
+- **Periodic re-KYC refresh (CDD)** — an approval grants a validity
+  window tiered by the risk band it was approved at (sample policy:
+  low 36 months, medium 12, high 6; injectable, validated fail-closed
+  so validity never lengthens as risk rises). Cases record
+  `verifiedAt` / `refreshDueAt` / `verifiedRiskBand`; the scheduler
+  `tickRefresh(now)` moves cases at/past their due instant to
+  `REFRESH_DUE` (the due instant itself triggers) with audit entries
+  and signed `kyc.refresh_due` webhooks whose idempotency keys fold in
+  the due instant. Past due, a verification is stale: dependent
+  parties querying `verificationStatus` get a named `STALE` verdict
+  even before the tick runs, `assertVerificationCurrent` throws
+  `StaleVerificationError`, and a stale UBO no longer verifies a KYB
+  case. Refresh re-runs the full verification flow on the same case
+  (own prior record excluded from duplicate detection): a low-risk
+  pass renews validity at the new tier, medium/high routes to manual
+  review — never auto-rejecting an existing customer — with band
+  escalation flagged, risk migrations counted in `refreshReport`, and
+  no direct `REFRESH_DUE → APPROVED` edge to renew without
+  re-verification. Business cases refresh the same way via
+  `refreshBusinessCase`.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -74,7 +95,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 83 behavior tests
+npm test        # 98 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -150,6 +171,30 @@ const business = engine.verifyBusiness({
 // a shareholding table not summing to 100% throws KybValidationError.
 ```
 
+Verification validity is risk-tiered and refresh is scheduled, not
+assumed:
+
+```ts
+// Anna approved 2011-01-01 at low risk: refreshDueAt 2014-01-01.
+// (Custom tiers: new KycEngine(wl, secret, { refreshPolicy:
+//   { lowMonths: 12, mediumMonths: 6, highMonths: 3 } }))
+const tick = engine.tickRefresh(new Date(Date.UTC(2014, 0, 1)));
+// tick.newlyDueCaseIds: [caseId]; case state REFRESH_DUE
+// tick.webhooks[0]: signed kyc.refresh_due, refreshDueAt in payload,
+//   idempotency key derived from case + decision version + due instant
+
+engine.verificationStatus(caseId, dueDate);
+// { status: "STALE", state: "REFRESH_DUE", refreshDueAt: "2014-01-01...", ... }
+engine.assertVerificationCurrent(caseId, dueDate); // throws StaleVerificationError
+
+const refreshed = engine.refreshCase(caseId, applicantInput, dueDate);
+// low-risk pass: APPROVED, fresh verifiedAt/refreshDueAt, refresh.renewed
+// medium/high: MANUAL_REVIEW, refresh.escalated when the band rose,
+//   old window stays stale until a reviewer approves (granting that
+//   band's tier). engine.refreshReport(now) counts due / overdue /
+//   stale / refreshed / escalated and "low->medium" risk migrations.
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -173,6 +218,10 @@ const business = engine.verifyBusiness({
   forgets prior applications unless the caller persists fingerprints.
 - Risk weights and band thresholds are a transparent, testable starting
   point, not a regulatory policy; tune them against your own labeled data.
+- Periodic refresh scheduling is a **caller-advanced logical clock**
+  (`tickRefresh(now)`), not a real timer or cron, and the default
+  36/12/6-month tiers are a sample risk-based policy, not a
+  regulatory prescription; inject your own `refreshPolicy`.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -182,7 +231,7 @@ const business = engine.verifyBusiness({
 
 ## Tests
 
-83 behavior tests cover MRZ/ID check-digit verification and tamper
+98 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -196,7 +245,14 @@ verdicts, KYB beneficial-ownership aggregation (exactly-25% UBO
 identification, direct + indirect path summing, fail-closed ownership
 tables, director/UBO screening, UBO individual-case linkage blocking
 approval, company-age and registration-number signals, reason-code
-increment recomputation), and full engine flows (approve / review /
+increment recomputation), periodic re-KYC refresh (per-band validity
+tiers and policy validation, due-instant-exact ticking, refresh-due
+webhook idempotency, named stale verdicts and the throwing gate,
+refresh renewal without self-duplicate signals, risk-escalation
+routing to manual review including high-risk refreshes, KYB refresh
+with stale-UBO blocking and fail-closed malformed submissions,
+watchlist hits landing while refresh is due, and monitoring-restore
+window preservation), and full engine flows (approve / review /
 reject).
 
 MIT

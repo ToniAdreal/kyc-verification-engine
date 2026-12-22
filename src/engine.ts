@@ -9,7 +9,7 @@ import { AuditLog } from "./audit.js";
 import { CaseStore, type KycCase } from "./case.js";
 import { ageInYears } from "./idcard.js";
 import { daysUntilExpiry, expandMrzDate, isDocumentExpired, parseTd3Mrz } from "./mrz.js";
-import { assessKybRisk, assessRisk, type RiskAssessment } from "./risk.js";
+import { assessKybRisk, assessRisk, type RiskAssessment, type RiskBand } from "./risk.js";
 import {
   Watchlist,
   nameSimilarity,
@@ -37,12 +37,28 @@ import {
 } from "./monitoring.js";
 import { signDecisionWebhook, type DecisionEvent, type SignedWebhook } from "./webhook.js";
 import { DuplicateIndex, type DuplicateIndexOptions, type DuplicateReport } from "./duplicates.js";
+import {
+  StaleVerificationError,
+  riskBandRank,
+  type RefreshPolicy,
+  type VerificationStatus,
+} from "./refresh.js";
 
 export interface ApplicantInput {
   declaredName: string;
   declaredDob: string; // YYYY-MM-DD
   mrzLine1: string;
   mrzLine2: string;
+}
+
+/** What a refresh re-verification did to the previous validity window. */
+export interface RefreshOutcomeInfo {
+  previousBand: RiskBand;
+  newBand: RiskBand;
+  /** New band ranks above the band the expiring window was granted at. */
+  escalated: boolean;
+  /** True when the refresh passed and a fresh validity window was granted. */
+  renewed: boolean;
 }
 
 export interface VerificationOutcome {
@@ -53,6 +69,8 @@ export interface VerificationOutcome {
   duplicates: DuplicateReport;
   risk: RiskAssessment;
   webhook: SignedWebhook;
+  /** Present only when this outcome came from refreshCase(). */
+  refresh?: RefreshOutcomeInfo;
 }
 
 /** An identified UBO joined with the state of their individual KYC case. */
@@ -79,6 +97,35 @@ export interface BusinessVerificationOutcome {
   uboScreening: { name: string; screening: ScreeningResult }[];
   risk: RiskAssessment;
   webhook: SignedWebhook;
+  /** Present only when this outcome came from refreshBusinessCase(). */
+  refresh?: RefreshOutcomeInfo;
+}
+
+export interface RefreshReport {
+  asOf: string;
+  /** Cases currently REFRESH_DUE awaiting re-verification. */
+  dueCaseCount: number;
+  dueCaseIds: string[];
+  /** Cases past their refresh-due instant (due, or approved but not yet ticked). */
+  overdueCaseCount: number;
+  overdueCaseIds: string[];
+  /** Cases whose verification a dependent party must treat as stale. */
+  staleCaseCount: number;
+  /** Refresh re-verifications completed with renewal, lifetime of this engine. */
+  refreshedCaseCount: number;
+  /** Refreshes whose risk band escalated, lifetime of this engine. */
+  escalatedCaseCount: number;
+  /** Band migrations at refresh, keyed "low->medium" etc.; same-band excluded. */
+  riskMigrations: Record<string, number>;
+}
+
+export interface RefreshTickReport {
+  now: string;
+  /** Cases this tick moved APPROVED -> REFRESH_DUE (due instant reached). */
+  newlyDueCaseIds: string[];
+  /** Signed kyc.refresh_due webhooks, idempotency-keyed by due instant. */
+  webhooks: SignedWebhook[];
+  report: RefreshReport;
 }
 
 export interface WatchlistRescreenReport {
@@ -105,13 +152,21 @@ export class KycEngine {
   readonly cases: CaseStore;
   readonly duplicates: DuplicateIndex;
   private decisionVersions = new Map<string, number>();
+  private refreshedCaseCount = 0;
+  private escalatedCaseCount = 0;
+  private riskMigrations = new Map<string, number>();
 
   constructor(
     private readonly watchlist: Watchlist,
     private readonly webhookSecret: string,
-    opts: { reviewSlaMs?: number; duplicates?: DuplicateIndexOptions } = {},
+    opts: {
+      reviewSlaMs?: number;
+      duplicates?: DuplicateIndexOptions;
+      /** Risk-tiered validity windows; partial merges over the defaults. */
+      refreshPolicy?: Partial<RefreshPolicy>;
+    } = {},
   ) {
-    this.cases = new CaseStore(this.audit, opts.reviewSlaMs);
+    this.cases = new CaseStore(this.audit, opts.reviewSlaMs, opts.refreshPolicy);
     this.duplicates = new DuplicateIndex(opts.duplicates);
   }
 
@@ -128,13 +183,208 @@ export class KycEngine {
     return resolved;
   }
 
+  /**
+   * Periodic re-KYC scheduler tick (caller-advanced logical clock).
+   * Every APPROVED case whose risk-tiered validity has run out
+   * (now >= refreshDueAt; the due instant itself triggers) moves to
+   * REFRESH_DUE with an audit entry and a signed kyc.refresh_due
+   * webhook whose idempotency key folds in the due instant. Ticking
+   * again never re-fires for a case already due.
+   */
+  tickRefresh(now = new Date()): RefreshTickReport {
+    const due = this.cases
+      .all()
+      .filter(
+        (c) =>
+          c.state === "APPROVED" &&
+          c.refreshDueAt !== null &&
+          now.getTime() >= c.refreshDueAt.getTime(),
+      )
+      .sort(
+        (a, b) =>
+          (a.refreshDueAt?.getTime() ?? 0) - (b.refreshDueAt?.getTime() ?? 0) ||
+          a.id.localeCompare(b.id, undefined, { numeric: true }),
+      );
+    const webhooks: SignedWebhook[] = [];
+    for (const c of due) {
+      const refreshDueAt = c.refreshDueAt!.toISOString();
+      this.cases.transition(c.id, "REFRESH_DUE", {
+        reason: `periodic re-KYC: ${c.verifiedRiskBand ?? "low"}-risk validity expired at ${refreshDueAt}`,
+        now,
+      });
+      this.duplicates.updateState(c.id, "REFRESH_DUE");
+      this.audit.append(
+        c.id,
+        "refresh_due",
+        {
+          verifiedAt: c.verifiedAt?.toISOString() ?? null,
+          refreshDueAt,
+          riskBand: c.verifiedRiskBand,
+        },
+        now,
+      );
+      webhooks.push(
+        this.emitDecision(c.id, "kyc.refresh_due", c.verifiedRiskBand ?? "low", ["REFRESH_DUE"], now, {
+          refreshDueAt,
+        }),
+      );
+    }
+    return {
+      now: now.toISOString(),
+      newlyDueCaseIds: due.map((c) => c.id),
+      webhooks,
+      report: this.refreshReport(now),
+    };
+  }
+
+  /**
+   * Named verdict for dependent parties: is this case's verification
+   * still current? An approved case at/past its due instant is STALE
+   * even before the scheduler tick runs — never silently valid.
+   */
+  verificationStatus(caseId: string, now = new Date()): VerificationStatus {
+    const c = this.cases.get(caseId);
+    const overdueMs =
+      c.refreshDueAt !== null ? Math.max(0, now.getTime() - c.refreshDueAt.getTime()) : 0;
+    const pastDue = c.refreshDueAt !== null && now.getTime() >= c.refreshDueAt.getTime();
+    let status: VerificationStatus["status"];
+    if (c.state === "APPROVED") status = pastDue ? "STALE" : "VALID";
+    else if (c.state === "REFRESH_DUE") status = "STALE";
+    else if (c.state === "REVIEW_REQUIRED") status = "REVIEW_REQUIRED";
+    else status = "NOT_VERIFIED";
+    return {
+      caseId,
+      status,
+      state: c.state,
+      riskBand: c.verifiedRiskBand,
+      verifiedAt: c.verifiedAt?.toISOString() ?? null,
+      refreshDueAt: c.refreshDueAt?.toISOString() ?? null,
+      overdueMs,
+    };
+  }
+
+  /**
+   * Gate for dependent parties (e.g. UBO linkage, account actions):
+   * returns the status when VALID, throws StaleVerificationError when
+   * the validity window has run out, and a plain Error naming the
+   * state when the case was never (or is no longer) verified.
+   */
+  assertVerificationCurrent(caseId: string, now = new Date()): VerificationStatus {
+    const status = this.verificationStatus(caseId, now);
+    if (status.status === "VALID") return status;
+    if (status.status === "STALE") throw new StaleVerificationError(caseId, status.refreshDueAt);
+    throw new Error(
+      `case ${caseId} is not currently verified (state ${status.state}, status ${status.status})`,
+    );
+  }
+
+  /** Refresh book: due / overdue / stale counts plus lifetime refresh outcomes. */
+  refreshReport(now = new Date()): RefreshReport {
+    const dueCases = this.cases.all().filter((c) => c.state === "REFRESH_DUE");
+    const overdueCases = this.cases
+      .all()
+      .filter(
+        (c) =>
+          (c.state === "REFRESH_DUE" || c.state === "APPROVED") &&
+          c.refreshDueAt !== null &&
+          now.getTime() > c.refreshDueAt.getTime(),
+      );
+    const staleCaseCount = this.cases
+      .all()
+      .filter((c) => this.verificationStatus(c.id, now).status === "STALE").length;
+    return {
+      asOf: now.toISOString(),
+      dueCaseCount: dueCases.length,
+      dueCaseIds: dueCases.map((c) => c.id),
+      overdueCaseCount: overdueCases.length,
+      overdueCaseIds: overdueCases.map((c) => c.id),
+      staleCaseCount,
+      refreshedCaseCount: this.refreshedCaseCount,
+      escalatedCaseCount: this.escalatedCaseCount,
+      riskMigrations: Object.fromEntries(this.riskMigrations),
+    };
+  }
+
+  /**
+   * Decision routing shared by onboarding and refresh. Onboarding:
+   * low approves, medium reviews, high rejects. Refresh never
+   * auto-rejects an existing customer and never auto-renews above
+   * low: medium/high at refresh (escalated or not) goes to manual
+   * review, where a reviewer approval grants the new tier's window.
+   */
+  private decide(
+    caseId: string,
+    risk: RiskAssessment,
+    now: Date,
+    opts: { refresh: boolean; label: string },
+  ): DecisionEvent {
+    if (risk.band === "low") {
+      this.cases.transition(caseId, "APPROVED", { reason: `auto: low ${opts.label}risk`, now });
+      return "kyc.approved";
+    }
+    if (risk.band === "medium" || opts.refresh) {
+      this.cases.transition(caseId, "MANUAL_REVIEW", {
+        reason: `auto: ${risk.band} ${opts.label}risk${opts.refresh ? " at re-KYC refresh" : ""}`,
+        now,
+      });
+      return "kyc.review_required";
+    }
+    this.cases.transition(caseId, "REJECTED", { reason: `auto: high ${opts.label}risk`, now });
+    return "kyc.rejected";
+  }
+
+  /** Bookkeeping + audit for a completed refresh re-verification. */
+  private completeRefresh(
+    caseId: string,
+    previousBand: RiskBand,
+    risk: RiskAssessment,
+    now: Date,
+  ): RefreshOutcomeInfo {
+    const c = this.cases.get(caseId);
+    const escalated = riskBandRank(risk.band) > riskBandRank(previousBand);
+    const renewed = c.state === "APPROVED";
+    if (renewed) this.refreshedCaseCount++;
+    if (escalated) this.escalatedCaseCount++;
+    if (risk.band !== previousBand) {
+      const key = `${previousBand}->${risk.band}`;
+      this.riskMigrations.set(key, (this.riskMigrations.get(key) ?? 0) + 1);
+    }
+    this.audit.append(
+      caseId,
+      "refresh_completed",
+      {
+        previousBand,
+        newBand: risk.band,
+        escalated,
+        renewed,
+        verifiedAt: c.verifiedAt?.toISOString() ?? null,
+        refreshDueAt: c.refreshDueAt?.toISOString() ?? null,
+      },
+      now,
+    );
+    return { previousBand, newBand: risk.band, escalated, renewed };
+  }
+
+  private requireRefreshDue(caseId: string, kind: "individual" | "business"): RiskBand {
+    const c = this.cases.get(caseId);
+    if (c.kind !== kind) {
+      throw new Error(`case ${caseId} is a ${c.kind} case, not ${kind}; use the matching refresh path`);
+    }
+    if (c.state !== "REFRESH_DUE") {
+      throw new Error(
+        `case ${caseId} is ${c.state}, not REFRESH_DUE; refresh runs only once validity has run out (tickRefresh)`,
+      );
+    }
+    return c.verifiedRiskBand ?? c.risk?.band ?? "low";
+  }
+
   private emitDecision(
     caseId: string,
     event: DecisionEvent,
     riskBand: string,
     reasonCodes: string[],
     now: Date,
-    listVersion?: string,
+    opts: { listVersion?: string; refreshDueAt?: string } = {},
   ): SignedWebhook {
     const version = (this.decisionVersions.get(caseId) ?? 0) + 1;
     this.decisionVersions.set(caseId, version);
@@ -145,7 +395,8 @@ export class KycEngine {
       occurredAt: now.toISOString(),
       riskBand,
       reasonCodes,
-      ...(listVersion ? { listVersion } : {}),
+      ...(opts.listVersion ? { listVersion: opts.listVersion } : {}),
+      ...(opts.refreshDueAt ? { refreshDueAt: opts.refreshDueAt } : {}),
     });
     this.audit.append(caseId, "webhook_signed", { event, idempotencyKey: webhook.payload.idempotencyKey }, now);
     return webhook;
@@ -180,7 +431,9 @@ export class KycEngine {
 
     const monitored = this.cases
       .all()
-      .filter((c) => c.state === "APPROVED" || c.state === "REVIEW_REQUIRED");
+      .filter(
+        (c) => c.state === "APPROVED" || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE",
+      );
     const approved = monitored.filter((c) => c.state === "APPROVED");
 
     // Delta path is only valid when the case's recorded hits came from
@@ -240,8 +493,11 @@ export class KycEngine {
         },
         now,
       );
-      if (result.newHitEntryIds.length > 0 && (wasApproved || c.state === "REVIEW_REQUIRED")) {
-        if (wasApproved) {
+      if (
+        result.newHitEntryIds.length > 0 &&
+        (wasApproved || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE")
+      ) {
+        if (wasApproved || c.state === "REFRESH_DUE") {
           this.cases.transition(c.id, "REVIEW_REQUIRED", {
             reason: `ongoing monitoring: new hit under watchlist ${next.version} (${result.newHitEntryIds.join(", ")})`,
             now,
@@ -257,7 +513,7 @@ export class KycEngine {
             topScore >= 0.95 ? "high" : "medium",
             [topScore >= 0.95 ? "SCREENING_HIT_HIGH" : "SCREENING_HIT_MEDIUM"],
             now,
-            next.version,
+            { listVersion: next.version },
           ),
         );
       }
@@ -318,7 +574,7 @@ export class KycEngine {
       { reviewer, clearedHitEntryIds: cleared, listVersion: this.watchlist.version },
       now,
     );
-    return this.emitDecision(caseId, "kyc.approved", "low", [], now, this.watchlist.version);
+    return this.emitDecision(caseId, "kyc.approved", "low", [], now, { listVersion: this.watchlist.version });
   }
 
   /**
@@ -334,6 +590,43 @@ export class KycEngine {
    * company-registry API is consulted.
    */
   verifyBusiness(input: BusinessApplicationInput, now = new Date()): BusinessVerificationOutcome {
+    const prepared = this.prepareBusiness(input, now);
+    const kycCase = this.cases.create(input.companyName, now, "business");
+    return this.runBusinessVerification(kycCase, input, prepared, now, null);
+  }
+
+  /**
+   * Periodic KYB refresh: re-run the full business verification on a
+   * REFRESH_DUE business case (same case id, continuous audit chain).
+   * Input validation and ownership aggregation fail closed before the
+   * case is touched, so a malformed refresh submission leaves it
+   * REFRESH_DUE. A low-risk pass renews validity; medium/high routes
+   * to manual review (escalation flagged when the band rose) — an
+   * existing business customer is never auto-rejected at refresh.
+   * UBOs whose individual KYC is stale count as unverified.
+   */
+  refreshBusinessCase(
+    caseId: string,
+    input: BusinessApplicationInput,
+    now = new Date(),
+  ): BusinessVerificationOutcome {
+    const previousBand = this.requireRefreshDue(caseId, "business");
+    const prepared = this.prepareBusiness(input, now);
+    const c = this.cases.get(caseId);
+    this.audit.append(
+      caseId,
+      "refresh_started",
+      {
+        previousBand,
+        verifiedAt: c.verifiedAt?.toISOString() ?? null,
+        refreshDueAt: c.refreshDueAt?.toISOString() ?? null,
+      },
+      now,
+    );
+    return this.runBusinessVerification(c, input, prepared, now, previousBand);
+  }
+
+  private prepareBusiness(input: BusinessApplicationInput, now: Date) {
     if (input.companyName.trim() === "") throw new Error("companyName must not be empty");
     if (input.jurisdiction.trim() === "") throw new Error("jurisdiction must not be empty");
     if (input.directors.length === 0) throw new Error("at least one director is required");
@@ -351,15 +644,28 @@ export class KycEngine {
           const linked = this.cases.all().find((c) => c.id === owner.kycCaseId);
           if (linked) {
             kycState = linked.state;
+            // A stale (past-due) individual verification does not
+            // verify a UBO, even before the refresh tick has run.
             verified =
-              linked.state === "APPROVED" &&
+              this.verificationStatus(linked.id, now).status === "VALID" &&
               normalizeName(linked.applicantName) === normalizeName(owner.name);
           }
         }
         return { ...owner, kycState, verified };
       });
 
-    const kycCase = this.cases.create(input.companyName, now);
+    return { registrationNumberValid, ageDays, owners, ubos };
+  }
+
+  private runBusinessVerification(
+    kycCase: KycCase,
+    input: BusinessApplicationInput,
+    prepared: ReturnType<KycEngine["prepareBusiness"]>,
+    now: Date,
+    previousBand: RiskBand | null,
+  ): BusinessVerificationOutcome {
+    const { registrationNumberValid, ageDays, owners, ubos } = prepared;
+    kycCase.applicantName = input.companyName;
     this.cases.transition(kycCase.id, "DOCUMENT_CHECK", { now });
     this.audit.append(
       kycCase.id,
@@ -434,26 +740,16 @@ export class KycEngine {
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
-    let event: DecisionEvent;
-    if (risk.band === "low") {
-      this.cases.transition(kycCase.id, "APPROVED", { reason: "auto: low KYB risk", now });
-      event = "kyc.approved";
-    } else if (risk.band === "medium") {
-      this.cases.transition(kycCase.id, "MANUAL_REVIEW", { reason: "auto: medium KYB risk", now });
-      event = "kyc.review_required";
-    } else {
-      this.cases.transition(kycCase.id, "REJECTED", { reason: "auto: high KYB risk", now });
-      event = "kyc.rejected";
-    }
+    const event = this.decide(kycCase.id, risk, now, {
+      refresh: previousBand !== null,
+      label: "KYB ",
+    });
 
-    const webhook = this.emitDecision(
-      kycCase.id,
-      event,
-      risk.band,
-      risk.reasons.map((r) => r.code),
-      now,
-      this.watchlist.version,
-    );
+    const webhook = this.emitDecision(kycCase.id, event, risk.band, risk.reasons.map((r) => r.code), now, {
+      listVersion: this.watchlist.version,
+    });
+    const refresh =
+      previousBand !== null ? this.completeRefresh(kycCase.id, previousBand, risk, now) : undefined;
 
     return {
       case: this.cases.get(kycCase.id),
@@ -465,11 +761,49 @@ export class KycEngine {
       uboScreening,
       risk,
       webhook,
+      ...(refresh ? { refresh } : {}),
     };
   }
 
   verify(input: ApplicantInput, now = new Date()): VerificationOutcome {
     const kycCase = this.cases.create(input.declaredName, now);
+    return this.runVerification(kycCase, input, now, null);
+  }
+
+  /**
+   * Periodic re-KYC refresh: re-run the full verification flow
+   * (document checks, screening, duplicate/velocity, risk scoring) on
+   * a REFRESH_DUE case — same case id, continuous audit chain, and
+   * the case's own prior record excluded from duplicate detection so
+   * a customer is never flagged as a duplicate of themselves. A
+   * low-risk pass renews validity at the new band's tier; medium/high
+   * routes to manual review (escalation flagged when the band rose
+   * above the expiring window's band) and the old window stays stale
+   * until a reviewer approves.
+   */
+  refreshCase(caseId: string, input: ApplicantInput, now = new Date()): VerificationOutcome {
+    const previousBand = this.requireRefreshDue(caseId, "individual");
+    const c = this.cases.get(caseId);
+    this.audit.append(
+      caseId,
+      "refresh_started",
+      {
+        previousBand,
+        verifiedAt: c.verifiedAt?.toISOString() ?? null,
+        refreshDueAt: c.refreshDueAt?.toISOString() ?? null,
+      },
+      now,
+    );
+    return this.runVerification(c, input, now, previousBand);
+  }
+
+  private runVerification(
+    kycCase: KycCase,
+    input: ApplicantInput,
+    now: Date,
+    previousBand: RiskBand | null,
+  ): VerificationOutcome {
+    kycCase.applicantName = input.declaredName;
     this.cases.transition(kycCase.id, "DOCUMENT_CHECK", { now });
 
     const mrz = parseTd3Mrz(input.mrzLine1, input.mrzLine2);
@@ -510,11 +844,26 @@ export class KycEngine {
     // index; the document number itself is never stored or audited.
     const documentFingerprint = this.duplicates.fingerprint(mrz.issuingState, mrz.documentNumber);
     const personKey = this.duplicates.personKey(docName, dobIso);
-    const duplicates = this.duplicates.check({ documentFingerprint, personKey }, now);
-    this.duplicates.record(
-      { caseId: kycCase.id, documentFingerprint, personKey, state: "SCREENING" },
+    const duplicates = this.duplicates.check(
+      {
+        documentFingerprint,
+        personKey,
+        // Refresh re-verifies the same case; it is not its own duplicate.
+        ...(previousBand !== null ? { excludeCaseId: kycCase.id } : {}),
+      },
       now,
     );
+    if (previousBand !== null) {
+      this.duplicates.recordOrUpdate(
+        { caseId: kycCase.id, documentFingerprint, personKey, state: "SCREENING" },
+        now,
+      );
+    } else {
+      this.duplicates.record(
+        { caseId: kycCase.id, documentFingerprint, personKey, state: "SCREENING" },
+        now,
+      );
+    }
     this.audit.append(
       kycCase.id,
       "duplicate_checked",
@@ -541,32 +890,25 @@ export class KycEngine {
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
-    let event: DecisionEvent;
-    if (risk.band === "low") {
-      this.cases.transition(kycCase.id, "APPROVED", { reason: "auto: low risk", now });
-      event = "kyc.approved";
-    } else if (risk.band === "medium") {
-      this.cases.transition(kycCase.id, "MANUAL_REVIEW", { reason: "auto: medium risk", now });
-      event = "kyc.review_required";
-    } else {
-      this.cases.transition(kycCase.id, "REJECTED", { reason: "auto: high risk", now });
-      event = "kyc.rejected";
-    }
+    const event = this.decide(kycCase.id, risk, now, {
+      refresh: previousBand !== null,
+      label: "",
+    });
 
     this.duplicates.updateState(kycCase.id, this.cases.get(kycCase.id).state);
 
-    const version = (this.decisionVersions.get(kycCase.id) ?? 0) + 1;
-    this.decisionVersions.set(kycCase.id, version);
-    const webhook = signDecisionWebhook(this.webhookSecret, {
-      event,
-      caseId: kycCase.id,
-      decisionVersion: version,
-      occurredAt: now.toISOString(),
-      riskBand: risk.band,
-      reasonCodes: risk.reasons.map((r) => r.code),
-    });
-    this.audit.append(kycCase.id, "webhook_signed", { event, idempotencyKey: webhook.payload.idempotencyKey }, now);
+    const webhook = this.emitDecision(kycCase.id, event, risk.band, risk.reasons.map((r) => r.code), now);
+    const refresh =
+      previousBand !== null ? this.completeRefresh(kycCase.id, previousBand, risk, now) : undefined;
 
-    return { case: this.cases.get(kycCase.id), documentValid: mrz.valid, screening, duplicates, risk, webhook };
+    return {
+      case: this.cases.get(kycCase.id),
+      documentValid: mrz.valid,
+      screening,
+      duplicates,
+      risk,
+      webhook,
+      ...(refresh ? { refresh } : {}),
+    };
   }
 }

@@ -146,16 +146,25 @@ export class DuplicateIndex {
    * the current application is counted for velocity but is not yet a
    * match candidate for the duplicate signals.
    */
-  check(input: { documentFingerprint: string; personKey: string }, now = new Date()): DuplicateReport {
+  check(
+    input: { documentFingerprint: string; personKey: string; excludeCaseId?: string },
+    now = new Date(),
+  ): DuplicateReport {
     const nowMs = now.getTime();
     this.prune(nowMs);
     const signals: DuplicateSignal[] = [];
+    // A re-KYC refresh re-verifies the same case: its own prior record
+    // is not a duplicate of itself and does not count for velocity.
+    const candidates = this.records.filter((r) => r.caseId !== input.excludeCaseId);
 
     if (!this.resolvedDocuments.has(input.documentFingerprint)) {
-      const matched = this.records.filter(
+      const matched = candidates.filter(
         (r) =>
           r.documentFingerprint === input.documentFingerprint &&
-          (r.state === "APPROVED" || r.state === "MANUAL_REVIEW"),
+          (r.state === "APPROVED" ||
+            r.state === "MANUAL_REVIEW" ||
+            r.state === "REVIEW_REQUIRED" ||
+            r.state === "REFRESH_DUE"),
       );
       if (matched.length > 0) {
         signals.push({
@@ -167,7 +176,7 @@ export class DuplicateIndex {
     }
 
     if (!this.resolvedPersons.has(input.personKey)) {
-      const matched = this.records.filter(
+      const matched = candidates.filter(
         (r) =>
           r.personKey === input.personKey &&
           r.documentFingerprint !== input.documentFingerprint &&
@@ -183,7 +192,7 @@ export class DuplicateIndex {
     }
 
     const windowStart = nowMs - this.velocityWindowMs;
-    const inWindow = this.records.filter(
+    const inWindow = candidates.filter(
       (r) =>
         r.atMs > windowStart &&
         r.atMs <= nowMs &&
@@ -209,6 +218,33 @@ export class DuplicateIndex {
   }, now = new Date()): void {
     this.prune(now.getTime());
     this.records.push({ ...input, atMs: now.getTime() });
+    this.prune(now.getTime());
+  }
+
+  /**
+   * Record a refresh re-verification against the case's existing index
+   * entry (document fingerprint may have changed with a renewed
+   * document), or record it fresh when the entry aged out of retention.
+   */
+  recordOrUpdate(
+    input: {
+      caseId: string;
+      documentFingerprint: string;
+      personKey: string;
+      state: CaseState;
+    },
+    now = new Date(),
+  ): void {
+    this.prune(now.getTime());
+    const existing = this.records.find((r) => r.caseId === input.caseId);
+    if (existing) {
+      existing.documentFingerprint = input.documentFingerprint;
+      existing.personKey = input.personKey;
+      existing.state = input.state;
+      existing.atMs = now.getTime();
+    } else {
+      this.records.push({ ...input, atMs: now.getTime() });
+    }
     this.prune(now.getTime());
   }
 

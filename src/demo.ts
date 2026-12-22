@@ -90,3 +90,36 @@ console.log("kyb case:", business.case.id, "state:", business.case.state,
   "risk:", business.risk.band, business.risk.score,
   "webhook:", business.webhook.payload.event,
   "audit chain valid:", engine.audit.verifyChain());
+
+// Periodic re-KYC: both approved cases carry a low-risk 36-month validity
+// window from 2011-01-01. The scheduler tick at the due instant moves
+// them to REFRESH_DUE with signed kyc.refresh_due webhooks, dependent
+// queries report STALE, and Anna's refresh re-verification escalates to
+// manual review because her specimen document expired in 2012.
+const dueAt = new Date(Date.UTC(2014, 0, 1));
+const tick = engine.tickRefresh(dueAt);
+console.log("refresh tick 2014-01-01: newly due", tick.newlyDueCaseIds,
+  "webhooks:", tick.webhooks.map((w) => w.payload.event),
+  "stale:", tick.report.staleCaseCount);
+console.log("verification status:", engine.verificationStatus(outcome.case.id, dueAt).status,
+  "refreshDueAt:", engine.verificationStatus(outcome.case.id, dueAt).refreshDueAt);
+try {
+  engine.assertVerificationCurrent(outcome.case.id, dueAt);
+} catch (err) {
+  console.log("dependent-party gate:", (err as Error).name, "-", (err as Error).message);
+}
+const refreshed = engine.refreshCase(
+  outcome.case.id,
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+  },
+  dueAt,
+);
+console.log("refresh re-verification:", refreshed.case.id, "state:", refreshed.case.state,
+  "risk:", refreshed.risk.band, refreshed.risk.reasons.map((r) => r.code),
+  "escalated:", refreshed.refresh?.escalated, "renewed:", refreshed.refresh?.renewed,
+  "migrations:", engine.refreshReport(dueAt).riskMigrations,
+  "audit chain valid:", engine.audit.verifyChain());

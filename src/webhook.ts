@@ -6,7 +6,11 @@
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-export type DecisionEvent = "kyc.approved" | "kyc.rejected" | "kyc.review_required";
+export type DecisionEvent =
+  | "kyc.approved"
+  | "kyc.rejected"
+  | "kyc.review_required"
+  | "kyc.refresh_due";
 
 export interface DecisionWebhook {
   event: DecisionEvent;
@@ -17,6 +21,8 @@ export interface DecisionWebhook {
   reasonCodes: string[];
   /** Watchlist version behind a monitoring decision, when applicable. */
   listVersion?: string;
+  /** Validity expiry behind a kyc.refresh_due event, when applicable. */
+  refreshDueAt?: string;
   idempotencyKey: string;
 }
 
@@ -27,11 +33,20 @@ export interface SignedWebhook {
   headers: Record<string, string>;
 }
 
-export function idempotencyKeyFor(caseId: string, decisionVersion: number, listVersion?: string): string {
+export function idempotencyKeyFor(
+  caseId: string,
+  decisionVersion: number,
+  listVersion?: string,
+  refreshDueAt?: string,
+): string {
   // Monitoring decisions fold the watchlist version into the key, so the
   // same case reopened by two different list versions never dedupes
   // against itself, while redelivery of one version's decision does.
-  const material = listVersion ? `${caseId}:${decisionVersion}:${listVersion}` : `${caseId}:${decisionVersion}`;
+  // Refresh-due events likewise fold in the due instant, so successive
+  // validity windows of one case never dedupe against each other.
+  let material = `${caseId}:${decisionVersion}`;
+  if (listVersion) material += `:${listVersion}`;
+  if (refreshDueAt) material += `:refresh:${refreshDueAt}`;
   return createHash("sha256").update(material).digest("hex").slice(0, 32);
 }
 
@@ -41,7 +56,7 @@ export function signDecisionWebhook(
 ): SignedWebhook {
   const payload: DecisionWebhook = {
     ...input,
-    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion, input.listVersion),
+    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion, input.listVersion, input.refreshDueAt),
   };
   const body = JSON.stringify(payload);
   const signature = createHmac("sha256", secret).update(body).digest("hex");

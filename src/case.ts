@@ -5,7 +5,12 @@
  */
 
 import { AuditLog } from "./audit.js";
-import type { RiskAssessment } from "./risk.js";
+import {
+  refreshDueAtFor,
+  resolveRefreshPolicy,
+  type RefreshPolicy,
+} from "./refresh.js";
+import type { RiskAssessment, RiskBand } from "./risk.js";
 
 export type CaseState =
   | "PENDING"
@@ -14,6 +19,8 @@ export type CaseState =
   | "MANUAL_REVIEW"
   /** Approved case reopened by ongoing-monitoring re-screening. */
   | "REVIEW_REQUIRED"
+  /** Approved case whose risk-tiered validity ran out; re-KYC refresh due. */
+  | "REFRESH_DUE"
   | "APPROVED"
   | "REJECTED";
 
@@ -23,11 +30,19 @@ const TRANSITIONS: Record<CaseState, CaseState[]> = {
   SCREENING: ["APPROVED", "MANUAL_REVIEW", "REJECTED"],
   MANUAL_REVIEW: ["APPROVED", "REJECTED"],
   // APPROVED is terminal for the onboarding flow, but ongoing monitoring
-  // may reopen it when a watchlist update produces a new hit. Clearing
-  // that hit never auto-restores: REVIEW_REQUIRED -> APPROVED requires
-  // an explicit reviewer confirmation (see KycEngine).
-  APPROVED: ["REVIEW_REQUIRED"],
+  // may reopen it when a watchlist update produces a new hit, and the
+  // periodic-refresh scheduler may move it to REFRESH_DUE when its
+  // risk-tiered validity runs out. Clearing a monitoring hit never
+  // auto-restores: REVIEW_REQUIRED -> APPROVED requires an explicit
+  // reviewer confirmation (see KycEngine).
+  APPROVED: ["REVIEW_REQUIRED", "REFRESH_DUE"],
   REVIEW_REQUIRED: ["APPROVED", "REJECTED", "MANUAL_REVIEW"],
+  // Refresh re-runs the full flow on the same case
+  // (REFRESH_DUE -> DOCUMENT_CHECK -> SCREENING -> decision); there is
+  // deliberately no direct REFRESH_DUE -> APPROVED edge, so a stale
+  // verification cannot be renewed without re-verification. A watchlist
+  // hit landing while refresh is pending escalates to REVIEW_REQUIRED.
+  REFRESH_DUE: ["DOCUMENT_CHECK", "REVIEW_REQUIRED", "MANUAL_REVIEW", "REJECTED"],
   REJECTED: [],
 };
 
@@ -40,6 +55,8 @@ export class IllegalTransitionError extends Error {
 
 export interface KycCase {
   id: string;
+  /** Individual KYC vs KYB business case; refresh paths differ by kind. */
+  kind: "individual" | "business";
   applicantName: string;
   state: CaseState;
   createdAt: Date;
@@ -57,21 +74,33 @@ export interface KycCase {
    * may confirm restoration to APPROVED; it never happens automatically.
    */
   clearedHitEntryIds: string[];
+  /** When the current validity window was granted; null until first approval. */
+  verifiedAt: Date | null;
+  /** verifiedAt + the approved band's validity tier; null until first approval. */
+  refreshDueAt: Date | null;
+  /** Risk band the current validity window was granted at. */
+  verifiedRiskBand: RiskBand | null;
 }
 
 export class CaseStore {
   private cases = new Map<string, KycCase>();
   private counter = 0;
 
+  readonly refreshPolicy: RefreshPolicy;
+
   constructor(
     private readonly audit: AuditLog,
     private readonly reviewSlaMs = 24 * 60 * 60 * 1000,
-  ) {}
+    refreshPolicy: Partial<RefreshPolicy> = {},
+  ) {
+    this.refreshPolicy = resolveRefreshPolicy(refreshPolicy);
+  }
 
-  create(applicantName: string, now = new Date()): KycCase {
+  create(applicantName: string, now = new Date(), kind: "individual" | "business" = "individual"): KycCase {
     const id = `case_${++this.counter}`;
     const c: KycCase = {
       id,
+      kind,
       applicantName,
       state: "PENDING",
       createdAt: now,
@@ -82,6 +111,9 @@ export class CaseStore {
       screeningHitEntryIds: [],
       screeningListVersion: null,
       clearedHitEntryIds: [],
+      verifiedAt: null,
+      refreshDueAt: null,
+      verifiedRiskBand: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -100,8 +132,21 @@ export class CaseStore {
     const from = c.state;
     c.state = to;
     const now = opts.now ?? new Date();
-    if (to === "MANUAL_REVIEW" || to === "REVIEW_REQUIRED") c.enteredReviewAt = now;
+    if (to === "MANUAL_REVIEW" || to === "REVIEW_REQUIRED" || to === "REFRESH_DUE") {
+      c.enteredReviewAt = now;
+    }
     if (to === "APPROVED" || to === "REJECTED") c.decisionReason = opts.reason ?? null;
+    if (to === "APPROVED" && from !== "REVIEW_REQUIRED") {
+      // Grant a fresh validity window at the band this approval carries
+      // (recorded risk; "low" when a bare CaseStore approval has none).
+      // REVIEW_REQUIRED -> APPROVED is a monitoring restore, not a fresh
+      // verification, so it preserves the original window: if that
+      // window already ran out, the next refresh tick still fires.
+      const band = c.risk?.band ?? "low";
+      c.verifiedAt = now;
+      c.verifiedRiskBand = band;
+      c.refreshDueAt = refreshDueAtFor(now, band, this.refreshPolicy);
+    }
     this.audit.append(id, "transition", { from, to, reason: opts.reason ?? null }, now);
     return c;
   }
@@ -135,16 +180,26 @@ export class CaseStore {
     this.audit.append(id, "risk_scored", { score: risk.score, band: risk.band, reasons: risk.reasons.map((r) => r.code) }, now);
   }
 
-  /** Manual-review queue (incl. monitoring-reopened cases), oldest first. */
+  /**
+   * Manual-review queue (incl. monitoring-reopened and refresh-due
+   * cases awaiting action), oldest first.
+   */
   reviewQueue(): KycCase[] {
     return [...this.cases.values()]
-      .filter((c) => c.state === "MANUAL_REVIEW" || c.state === "REVIEW_REQUIRED")
+      .filter(
+        (c) =>
+          c.state === "MANUAL_REVIEW" || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE",
+      )
       .sort((a, b) => (a.enteredReviewAt?.getTime() ?? 0) - (b.enteredReviewAt?.getTime() ?? 0));
   }
 
   isSlaBreached(id: string, now = new Date()): boolean {
     const c = this.get(id);
-    if ((c.state !== "MANUAL_REVIEW" && c.state !== "REVIEW_REQUIRED") || !c.enteredReviewAt) return false;
+    if (
+      (c.state !== "MANUAL_REVIEW" && c.state !== "REVIEW_REQUIRED" && c.state !== "REFRESH_DUE") ||
+      !c.enteredReviewAt
+    )
+      return false;
     return now.getTime() - c.enteredReviewAt.getTime() > this.reviewSlaMs;
   }
 
