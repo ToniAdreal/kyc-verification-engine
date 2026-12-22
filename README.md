@@ -21,6 +21,15 @@ account is approved.
   similarity, so transliteration and word-order variants still hit. Every
   hit carries evidence (matched entry, score, matched tokens, edit
   distance) and the list version used. Lists hot-reload with a new version.
+- **Duplicate & velocity detection** — a bounded cross-case index keyed by
+  HMAC document fingerprints (document numbers are never stored in
+  plaintext) and normalized name + date-of-birth person keys. A document
+  already approved/in review, the same person under a different document,
+  or a burst of applications inside the velocity window each raise a
+  reason-coded signal (`DUPLICATE_DOCUMENT` /
+  `POSSIBLE_DUPLICATE_PERSON` / `VELOCITY_HIGH`) that feeds risk scoring;
+  a reviewer-confirmed legitimate reapplication resolves the cluster and
+  is written to the audit log.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -42,7 +51,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 40 behavior tests
+npm test        # 52 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -62,6 +71,16 @@ const outcome = engine.verify({
 // outcome.case.state: "APPROVED" | "MANUAL_REVIEW" | "REJECTED"
 // outcome.risk: { score, band, reasons[] }
 // outcome.webhook: signed payload + headers, ready to POST
+// outcome.duplicates: cross-case duplicate/velocity signals for this case
+```
+
+Applying again with the same document is caught across cases:
+
+```ts
+const again = engine.verify(sameApplicant, later);
+// again.case.state: "MANUAL_REVIEW"
+// again.duplicates.signals: [{ code: "DUPLICATE_DOCUMENT", matchedCaseIds: ["case_1"], ... }]
+engine.markLegitimateReapplication(again.case.id, "reviewer-7"); // audited; cluster resolved
 ```
 
 ## Honest boundaries
@@ -75,13 +94,20 @@ const outcome = engine.verify({
 - MRZ check digits prove the printed data is internally consistent, not
   that the physical document is genuine; chip (eMRTD) authentication and
   document-forensics checks are out of scope.
+- Duplicate detection is hash equality over document fingerprints plus
+  rule-based name normalization, not biometric deduplication; the index
+  is in-memory and bounded (retention + max entries), so a restart
+  forgets prior applications unless the caller persists fingerprints.
 - Risk weights and band thresholds are a transparent, testable starting
   point, not a regulatory policy; tune them against your own labeled data.
 
 ## Tests
 
-40 behavior tests cover MRZ/ID check-digit verification and tamper
-detection, screening hits/aliases/transliteration, risk-band boundaries,
+52 behavior tests cover MRZ/ID check-digit verification and tamper
+detection, duplicate-document / duplicate-person / velocity signals
+(including threshold-exact and window-edge cases, legitimate-reapplication
+resolution, and no-plaintext-fingerprint storage), screening
+hits/aliases/transliteration, risk-band boundaries,
 state-machine legality, review-queue SLA behavior, audit-chain tamper
 detection and replay, webhook signing/idempotency, liveness protocol
 verdicts, and full engine flows (approve / review / reject).

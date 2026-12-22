@@ -1,1 +1,39 @@
-{"description":"Zero-dependency TypeScript KYC / identity-verification engine: ICAO 9303 MRZ and ISO 7064 document checks, sanctions/PEP name screening, weighted risk scoring, a case state machine with manual-review queue and SLA tracking, hash-chained audit trail, HMAC-signed decision webhooks, and a liveness challenge-response interface layer.","devDependencies":{"@types/node":"^26.6.12","typescript":"^5.6.0","vitest":"^2.1.0"},"engines":{"node":">=20"},"exports":{".":{"import":"./dist/index.js","types":"./dist/index.d.ts"}},"keywords":["kyc","identity-verification","aml","compliance","risk-scoring","screening"],"license":"MIT","main":"dist/index.js","name":"kyc-verification-engine","scripts":{"build":"tsc -p tsconfig.json","demo":"npm run build && node dist/demo.js","test":"vitest run"},"type":"module","types":"dist/index.d.ts","version":"1.0.0"}
+{
+  "description": "Zero-dependency TypeScript KYC / identity-verification engine: ICAO 9303 MRZ and ISO 7064 document checks, sanctions/PEP name screening, weighted risk scoring, a case state machine with manual-review queue and SLA tracking, hash-chained audit trail, duplicate-identity and application-velocity detection, HMAC-signed decision webhooks, and a liveness challenge-response interface layer.",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "keywords": [
+    "kyc",
+    "identity-verification",
+    "aml",
+    "compliance",
+    "risk-scoring",
+    "screening",
+    "duplicate-detection",
+    "velocity-checks",
+    "fraud-prevention"
+  ],
+  "license": "MIT",
+  "main": "dist/index.js",
+  "name": "kyc-verification-engine",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "demo": "npm run build && node dist/demo.js",
+    "test": "vitest run"
+  },
+  "type": "module",
+  "types": "dist/index.d.ts",
+  "version": "1.1.0"
+}

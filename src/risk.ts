@@ -14,7 +14,10 @@ export type ReasonCode =
   | "SCREENING_HIT_MEDIUM"
   | "UNDERAGE"
   | "NAME_MISMATCH"
-  | "DOB_MISMATCH";
+  | "DOB_MISMATCH"
+  | "DUPLICATE_DOCUMENT"
+  | "POSSIBLE_DUPLICATE_PERSON"
+  | "VELOCITY_HIGH";
 
 export interface RiskSignals {
   documentValid: boolean;
@@ -26,6 +29,10 @@ export interface RiskSignals {
   /** Declared-vs-document name similarity in [0,1]. */
   nameConsistency: number;
   dobConsistent: boolean;
+  /** Cross-case signals from the duplicate index; absent = not checked. */
+  duplicateDocument?: boolean;
+  possibleDuplicatePerson?: boolean;
+  velocityHigh?: boolean;
 }
 
 export interface RiskAssessment {
@@ -43,6 +50,9 @@ export const RISK_WEIGHTS = {
   underage: 40,
   nameMismatch: 25,
   dobMismatch: 20,
+  duplicateDocument: 40,
+  possibleDuplicatePerson: 30,
+  velocityHigh: 30,
 } as const;
 
 export function assessRisk(signals: RiskSignals): RiskAssessment {
@@ -59,6 +69,9 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
   if (signals.ageYears < 18) add("UNDERAGE", RISK_WEIGHTS.underage);
   if (signals.nameConsistency < 0.8) add("NAME_MISMATCH", RISK_WEIGHTS.nameMismatch);
   if (!signals.dobConsistent) add("DOB_MISMATCH", RISK_WEIGHTS.dobMismatch);
+  if (signals.duplicateDocument) add("DUPLICATE_DOCUMENT", RISK_WEIGHTS.duplicateDocument);
+  if (signals.possibleDuplicatePerson) add("POSSIBLE_DUPLICATE_PERSON", RISK_WEIGHTS.possibleDuplicatePerson);
+  if (signals.velocityHigh) add("VELOCITY_HIGH", RISK_WEIGHTS.velocityHigh);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
   const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";
