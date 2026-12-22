@@ -8,4 +8,5 @@ export * from "./webhook.js";
 export * from "./liveness.js";
 export * from "./duplicates.js";
 export * from "./monitoring.js";
+export * from "./kyb.js";
 export * from "./engine.js";

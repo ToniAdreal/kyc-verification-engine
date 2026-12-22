@@ -9,8 +9,24 @@ import { AuditLog } from "./audit.js";
 import { CaseStore, type KycCase } from "./case.js";
 import { ageInYears } from "./idcard.js";
 import { daysUntilExpiry, expandMrzDate, isDocumentExpired, parseTd3Mrz } from "./mrz.js";
-import { assessRisk, type RiskAssessment } from "./risk.js";
-import { Watchlist, nameSimilarity, type ScreeningResult, type WatchlistEntry } from "./screening.js";
+import { assessKybRisk, assessRisk, type RiskAssessment } from "./risk.js";
+import {
+  Watchlist,
+  nameSimilarity,
+  normalizeName,
+  type ScreeningResult,
+  type WatchlistEntry,
+} from "./screening.js";
+import {
+  MIN_COMPANY_AGE_DAYS,
+  aggregateOwnership,
+  companyAgeDays,
+  isValidRegistrationNumber,
+  parseIncorporationDate,
+  type AggregatedOwner,
+  type BusinessApplicationInput,
+} from "./kyb.js";
+import type { CaseState } from "./case.js";
 import {
   deltaRescreen,
   diffWatchlists,
@@ -35,6 +51,32 @@ export interface VerificationOutcome {
   screening: ScreeningResult;
   /** Cross-case duplicate/velocity signals for this application. */
   duplicates: DuplicateReport;
+  risk: RiskAssessment;
+  webhook: SignedWebhook;
+}
+
+/** An identified UBO joined with the state of their individual KYC case. */
+export interface UboRecord extends AggregatedOwner {
+  /** State of the linked individual case; null when unlinked or unknown. */
+  kycState: CaseState | null;
+  /**
+   * True only when the linked individual case is APPROVED and its
+   * applicant name matches the UBO. Anything else blocks business
+   * auto-approval via UBO_UNVERIFIED.
+   */
+  verified: boolean;
+}
+
+export interface BusinessVerificationOutcome {
+  case: KycCase;
+  registrationNumberValid: boolean;
+  companyAgeDays: number;
+  /** Every natural person in the structure, effective ownership desc. */
+  owners: AggregatedOwner[];
+  /** Owners at or above the UBO threshold, with KYC linkage resolved. */
+  ubos: UboRecord[];
+  directorScreening: { name: string; screening: ScreeningResult }[];
+  uboScreening: { name: string; screening: ScreeningResult }[];
   risk: RiskAssessment;
   webhook: SignedWebhook;
 }
@@ -277,6 +319,153 @@ export class KycEngine {
       now,
     );
     return this.emitDecision(caseId, "kyc.approved", "low", [], now, this.watchlist.version);
+  }
+
+  /**
+   * KYB business verification: registration-number format and company-age
+   * checks, UBO aggregation over direct/indirect shareholdings, watchlist
+   * screening of every director and identified UBO, and linkage to each
+   * UBO's individual KYC case. The business case runs on the same
+   * CaseStore state machine and audit chain as individual cases. A
+   * shareholding table that does not sum to 100% (at any level), a
+   * malformed/future incorporation date, or ambiguous UBO case linkage
+   * fails closed with KybValidationError before any case is created.
+   * Declared registry data is caller-supplied sample data; no real
+   * company-registry API is consulted.
+   */
+  verifyBusiness(input: BusinessApplicationInput, now = new Date()): BusinessVerificationOutcome {
+    if (input.companyName.trim() === "") throw new Error("companyName must not be empty");
+    if (input.jurisdiction.trim() === "") throw new Error("jurisdiction must not be empty");
+    if (input.directors.length === 0) throw new Error("at least one director is required");
+    const incorporation = parseIncorporationDate(input.incorporationDate, now);
+    const ageDays = companyAgeDays(incorporation, now);
+    const owners = aggregateOwnership(input.shareholders);
+    const registrationNumberValid = isValidRegistrationNumber(input.registrationNumber);
+
+    const ubos: UboRecord[] = owners
+      .filter((o) => o.isUbo)
+      .map((owner) => {
+        let kycState: CaseState | null = null;
+        let verified = false;
+        if (owner.kycCaseId) {
+          const linked = this.cases.all().find((c) => c.id === owner.kycCaseId);
+          if (linked) {
+            kycState = linked.state;
+            verified =
+              linked.state === "APPROVED" &&
+              normalizeName(linked.applicantName) === normalizeName(owner.name);
+          }
+        }
+        return { ...owner, kycState, verified };
+      });
+
+    const kycCase = this.cases.create(input.companyName, now);
+    this.cases.transition(kycCase.id, "DOCUMENT_CHECK", { now });
+    this.audit.append(
+      kycCase.id,
+      "kyb_business_checked",
+      {
+        registrationNumberValid,
+        incorporationDate: input.incorporationDate,
+        companyAgeDays: ageDays,
+        jurisdiction: input.jurisdiction,
+        directorCount: input.directors.length,
+      },
+      now,
+    );
+    this.audit.append(
+      kycCase.id,
+      "kyb_ownership_aggregated",
+      {
+        owners: owners.map((o) => ({
+          name: o.name,
+          effectivePercent: o.effectivePercent,
+          isUbo: o.isUbo,
+        })),
+        ubos: ubos.map((u) => ({
+          name: u.name,
+          effectivePercent: u.effectivePercent,
+          kycCaseId: u.kycCaseId,
+          kycState: u.kycState,
+          verified: u.verified,
+        })),
+      },
+      now,
+    );
+
+    this.cases.transition(kycCase.id, "SCREENING", { now });
+    const directorScreening = input.directors.map((d) => ({
+      name: d.name,
+      screening: this.watchlist.screen(d.name),
+    }));
+    const uboScreening = ubos.map((u) => ({ name: u.name, screening: this.watchlist.screen(u.name) }));
+    const directorHit = directorScreening.some((s) => s.screening.hits.length > 0);
+    const uboHit = uboScreening.some((s) => s.screening.hits.length > 0);
+    this.audit.append(
+      kycCase.id,
+      "kyb_screening_completed",
+      {
+        listVersion: this.watchlist.version,
+        directorHits: directorScreening.flatMap((s) =>
+          s.screening.hits.map((h) => ({ name: s.name, entryId: h.entryId })),
+        ),
+        uboHits: uboScreening.flatMap((s) =>
+          s.screening.hits.map((h) => ({ name: s.name, entryId: h.entryId })),
+        ),
+      },
+      now,
+    );
+    this.cases.recordScreening(kycCase.id, {
+      screenedName: input.companyName,
+      hitEntryIds: [
+        ...directorScreening.flatMap((s) => s.screening.hits.map((h) => h.entryId)),
+        ...uboScreening.flatMap((s) => s.screening.hits.map((h) => h.entryId)),
+      ],
+      listVersion: this.watchlist.version,
+    });
+
+    const risk = assessKybRisk({
+      registrationNumberValid,
+      companyTooNew: ageDays < MIN_COMPANY_AGE_DAYS,
+      directorScreeningHit: directorHit,
+      uboScreeningHit: uboHit,
+      uboUnverified: ubos.some((u) => !u.verified),
+      noUboIdentified: ubos.length === 0,
+    });
+    this.cases.recordRisk(kycCase.id, risk, now);
+
+    let event: DecisionEvent;
+    if (risk.band === "low") {
+      this.cases.transition(kycCase.id, "APPROVED", { reason: "auto: low KYB risk", now });
+      event = "kyc.approved";
+    } else if (risk.band === "medium") {
+      this.cases.transition(kycCase.id, "MANUAL_REVIEW", { reason: "auto: medium KYB risk", now });
+      event = "kyc.review_required";
+    } else {
+      this.cases.transition(kycCase.id, "REJECTED", { reason: "auto: high KYB risk", now });
+      event = "kyc.rejected";
+    }
+
+    const webhook = this.emitDecision(
+      kycCase.id,
+      event,
+      risk.band,
+      risk.reasons.map((r) => r.code),
+      now,
+      this.watchlist.version,
+    );
+
+    return {
+      case: this.cases.get(kycCase.id),
+      registrationNumberValid,
+      companyAgeDays: ageDays,
+      owners,
+      ubos,
+      directorScreening,
+      uboScreening,
+      risk,
+      webhook,
+    };
   }
 
   verify(input: ApplicantInput, now = new Date()): VerificationOutcome {

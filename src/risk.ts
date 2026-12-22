@@ -17,7 +17,13 @@ export type ReasonCode =
   | "DOB_MISMATCH"
   | "DUPLICATE_DOCUMENT"
   | "POSSIBLE_DUPLICATE_PERSON"
-  | "VELOCITY_HIGH";
+  | "VELOCITY_HIGH"
+  | "REGISTRATION_NUMBER_INVALID"
+  | "COMPANY_TOO_NEW"
+  | "DIRECTOR_SCREENING_HIT"
+  | "UBO_SCREENING_HIT"
+  | "UBO_UNVERIFIED"
+  | "NO_UBO_IDENTIFIED";
 
 export interface RiskSignals {
   documentValid: boolean;
@@ -72,6 +78,53 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
   if (signals.duplicateDocument) add("DUPLICATE_DOCUMENT", RISK_WEIGHTS.duplicateDocument);
   if (signals.possibleDuplicatePerson) add("POSSIBLE_DUPLICATE_PERSON", RISK_WEIGHTS.possibleDuplicatePerson);
   if (signals.velocityHigh) add("VELOCITY_HIGH", RISK_WEIGHTS.velocityHigh);
+
+  const score = reasons.reduce((s, r) => s + r.points, 0);
+  const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";
+  return { score, band, reasons };
+}
+
+/** KYB (business verification) signals; see kyb.ts for how they are derived. */
+export interface KybRiskSignals {
+  registrationNumberValid: boolean;
+  /** Incorporated fewer than MIN_COMPANY_AGE_DAYS ago. */
+  companyTooNew: boolean;
+  /** Any director hit the watchlist. */
+  directorScreeningHit: boolean;
+  /** Any identified UBO hit the watchlist. */
+  uboScreeningHit: boolean;
+  /** Any identified UBO without an APPROVED individual KYC case. */
+  uboUnverified: boolean;
+  /** Nobody reaches the UBO threshold (widely held / opaque structure). */
+  noUboIdentified: boolean;
+}
+
+export const KYB_RISK_WEIGHTS = {
+  registrationNumberInvalid: 40,
+  companyTooNew: 15,
+  directorScreeningHit: 30,
+  uboScreeningHit: 30,
+  uboUnverified: 30,
+  noUboIdentified: 30,
+} as const;
+
+/**
+ * Business-case risk on the same band scale as individual KYC: a single
+ * director/UBO hit or unverified UBO lands in "medium" (manual review,
+ * never auto-approve); stacked signals reach "high" (reject).
+ */
+export function assessKybRisk(signals: KybRiskSignals): RiskAssessment {
+  const reasons: { code: ReasonCode; points: number }[] = [];
+  const add = (code: ReasonCode, points: number) => reasons.push({ code, points });
+
+  if (!signals.registrationNumberValid) {
+    add("REGISTRATION_NUMBER_INVALID", KYB_RISK_WEIGHTS.registrationNumberInvalid);
+  }
+  if (signals.companyTooNew) add("COMPANY_TOO_NEW", KYB_RISK_WEIGHTS.companyTooNew);
+  if (signals.directorScreeningHit) add("DIRECTOR_SCREENING_HIT", KYB_RISK_WEIGHTS.directorScreeningHit);
+  if (signals.uboScreeningHit) add("UBO_SCREENING_HIT", KYB_RISK_WEIGHTS.uboScreeningHit);
+  if (signals.uboUnverified) add("UBO_UNVERIFIED", KYB_RISK_WEIGHTS.uboUnverified);
+  if (signals.noUboIdentified) add("NO_UBO_IDENTIFIED", KYB_RISK_WEIGHTS.noUboIdentified);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
   const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";

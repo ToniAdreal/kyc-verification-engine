@@ -58,3 +58,35 @@ console.log("watchlist sample-v3: cleared", v3.clearedCaseCount,
 const restored = engine.confirmRescreenRestore(outcome.case.id, "reviewer-7", now);
 console.log("restore confirmed:", engine.cases.get(outcome.case.id).state,
   "webhook:", restored.payload.event, "audit chain valid:", engine.audit.verifyChain());
+
+// KYB: business onboarding. Anna owns 30% directly plus 60% of HoldCo BV,
+// which owns 50% of the company — an effective 60% UBO stake. Her approved
+// individual case (case_1, restored above) verifies the UBO linkage.
+const business = engine.verifyBusiness(
+  {
+    companyName: "Eriksson Trading AB",
+    registrationNumber: "UTO-2005-00123",
+    incorporationDate: "2005-06-01",
+    jurisdiction: "UTO",
+    directors: [{ name: "Anna Maria Eriksson", kycCaseId: outcome.case.id }],
+    shareholders: [
+      { kind: "person", name: "Anna Maria Eriksson", ownershipPercent: 30, kycCaseId: outcome.case.id },
+      {
+        kind: "entity",
+        name: "HoldCo BV",
+        ownershipPercent: 50,
+        shareholders: [
+          { kind: "person", name: "Anna Maria Eriksson", ownershipPercent: 60, kycCaseId: outcome.case.id },
+          { kind: "person", name: "Bob Lindqvist", ownershipPercent: 40 },
+        ],
+      },
+      { kind: "person", name: "Carol Danvers", ownershipPercent: 20 },
+    ],
+  },
+  now,
+);
+console.log("kyb case:", business.case.id, "state:", business.case.state,
+  "ubos:", business.ubos.map((u) => `${u.name} ${u.effectivePercent}% verified=${u.verified}`),
+  "risk:", business.risk.band, business.risk.score,
+  "webhook:", business.webhook.payload.event,
+  "audit chain valid:", engine.audit.verifyChain());

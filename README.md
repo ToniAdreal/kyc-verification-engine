@@ -3,8 +3,9 @@
 A zero-runtime-dependency TypeScript engine for KYC / identity-verification
 workflows: document authenticity checks, sanctions & PEP name screening,
 weighted risk scoring, a case state machine with manual review and SLA
-tracking, ongoing-monitoring watchlist re-screening, a tamper-evident
-audit trail, and HMAC-signed decision webhooks.
+tracking, ongoing-monitoring watchlist re-screening, KYB business
+verification with beneficial-ownership (UBO) aggregation, a
+tamper-evident audit trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
 engineering: the same checks a fintech onboarding pipeline runs before an
@@ -42,6 +43,16 @@ account is approved.
   recorded but never auto-restores the case; a reviewer confirms
   restoration explicitly, also audited. Reusing a version string for
   different content fails closed.
+- **KYB business verification** — company registration-number format and
+  company-age checks; beneficial-ownership aggregation penetrating entity
+  shareholders (direct + indirect paths summed with exact rational
+  arithmetic, so exactly 25% is identified as a UBO), fail-closed when
+  any level's shareholding table does not sum to 100%; every director and
+  identified UBO is watchlist-screened, and each UBO must link to an
+  APPROVED individual KYC case or the business case cannot auto-approve
+  (`UBO_UNVERIFIED`); KYB reason codes (`DIRECTOR_SCREENING_HIT`,
+  `COMPANY_TOO_NEW`, `NO_UBO_IDENTIFIED`, …) feed the same risk bands,
+  case state machine, audit chain, and signed decision webhooks.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -63,7 +74,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 64 behavior tests
+npm test        # 83 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -113,6 +124,32 @@ engine.updateWatchlistAndRescreen(SAMPLE_WATCHLIST, "sample-v3");
 engine.confirmRescreenRestore(caseId, "reviewer-7"); // audited; back to APPROVED
 ```
 
+Business onboarding (KYB) aggregates beneficial ownership through holding
+companies and links each UBO to their individual KYC case:
+
+```ts
+const business = engine.verifyBusiness({
+  companyName: "Eriksson Trading AB",
+  registrationNumber: "UTO-2005-00123",
+  incorporationDate: "2005-06-01",
+  jurisdiction: "UTO",
+  directors: [{ name: "Anna Maria Eriksson", kycCaseId: annaCaseId }],
+  shareholders: [
+    { kind: "person", name: "Anna Maria Eriksson", ownershipPercent: 30, kycCaseId: annaCaseId },
+    { kind: "entity", name: "HoldCo BV", ownershipPercent: 50, shareholders: [
+      { kind: "person", name: "Anna Maria Eriksson", ownershipPercent: 60, kycCaseId: annaCaseId },
+      { kind: "person", name: "Bob Lindqvist", ownershipPercent: 40 },
+    ]},
+    { kind: "person", name: "Carol Danvers", ownershipPercent: 20 },
+  ],
+});
+// business.ubos: [{ name: "Anna Maria Eriksson", effectivePercent: 60,
+//                   verified: true, kycState: "APPROVED" }]
+// business.case.state: "APPROVED" — a director screening hit, an
+// unverified UBO, or no identified UBO would route to MANUAL_REVIEW;
+// a shareholding table not summing to 100% throws KybValidationError.
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -136,10 +173,16 @@ engine.confirmRescreenRestore(caseId, "reviewer-7"); // audited; back to APPROVE
   forgets prior applications unless the caller persists fingerprints.
 - Risk weights and band thresholds are a transparent, testable starting
   point, not a regulatory policy; tune them against your own labeled data.
+- KYB registry data (registration number, incorporation date, directors,
+  shareholding table) is **caller-declared sample data**. The
+  registration-number check is a format rule, not a lookup against any
+  real company registry, and ownership percentages are taken as declared;
+  production KYB requires a registry/beneficial-ownership data provider
+  behind the same interface.
 
 ## Tests
 
-64 behavior tests cover MRZ/ID check-digit verification and tamper
+83 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -149,6 +192,11 @@ reviewer-confirmed restoration), screening
 hits/aliases/transliteration, risk-band boundaries,
 state-machine legality, review-queue SLA behavior, audit-chain tamper
 detection and replay, webhook signing/idempotency, liveness protocol
-verdicts, and full engine flows (approve / review / reject).
+verdicts, KYB beneficial-ownership aggregation (exactly-25% UBO
+identification, direct + indirect path summing, fail-closed ownership
+tables, director/UBO screening, UBO individual-case linkage blocking
+approval, company-age and registration-number signals, reason-code
+increment recomputation), and full engine flows (approve / review /
+reject).
 
 MIT
