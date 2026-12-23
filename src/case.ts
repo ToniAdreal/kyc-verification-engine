@@ -10,6 +10,7 @@ import {
   resolveRefreshPolicy,
   type RefreshPolicy,
 } from "./refresh.js";
+import { capRefreshDueAt, type DocumentEligibility } from "./eligibility.js";
 import type { RiskAssessment, RiskBand } from "./risk.js";
 
 export type CaseState =
@@ -84,6 +85,13 @@ export interface KycCase {
   refreshDueAt: Date | null;
   /** Risk band the current validity window was granted at. */
   verifiedRiskBand: RiskBand | null;
+  /** Expiry/age-gate verdict from the last document check; null if none. */
+  eligibility: DocumentEligibility | null;
+  /**
+   * Exclusive instant the checked document stops being valid; caps the
+   * refresh-due instant so validity never outlives the document.
+   */
+  documentValidThrough: Date | null;
 }
 
 export class CaseStore {
@@ -118,6 +126,8 @@ export class CaseStore {
       verifiedAt: null,
       refreshDueAt: null,
       verifiedRiskBand: null,
+      eligibility: null,
+      documentValidThrough: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -149,7 +159,12 @@ export class CaseStore {
       const band = c.risk?.band ?? "low";
       c.verifiedAt = now;
       c.verifiedRiskBand = band;
-      c.refreshDueAt = refreshDueAtFor(now, band, this.refreshPolicy);
+      // Re-KYC linkage: when the document expires before the risk tier
+      // runs out, the document date governs the refresh-due instant.
+      c.refreshDueAt = capRefreshDueAt(
+        refreshDueAtFor(now, band, this.refreshPolicy),
+        c.documentValidThrough,
+      ).refreshDueAt;
     }
     this.audit.append(id, "transition", { from, to, reason: opts.reason ?? null }, now);
     return c;
@@ -176,6 +191,13 @@ export class CaseStore {
 
   all(): KycCase[] {
     return [...this.cases.values()];
+  }
+
+  /** Record the expiry/age-gate verdict (case detail + validity cap). */
+  recordEligibility(id: string, eligibility: DocumentEligibility): void {
+    const c = this.get(id);
+    c.eligibility = eligibility;
+    c.documentValidThrough = new Date(eligibility.documentValidThrough);
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {

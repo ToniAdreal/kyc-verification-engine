@@ -7,8 +7,14 @@
 
 import { AuditLog } from "./audit.js";
 import { CaseStore, type KycCase } from "./case.js";
-import { ageInYears } from "./idcard.js";
-import { daysUntilExpiry, expandMrzDate, isDocumentExpired, parseTd3Mrz } from "./mrz.js";
+import { expandMrzDate, parseTd3Mrz } from "./mrz.js";
+import {
+  evaluateMrzEligibility,
+  resolveAgeGatePolicy,
+  type AgeGatePolicy,
+  type AgeGatePolicyInput,
+  type DocumentEligibility,
+} from "./eligibility.js";
 import { assessKybRisk, assessRisk, type RiskAssessment, type RiskBand } from "./risk.js";
 import {
   Watchlist,
@@ -59,6 +65,12 @@ export interface ApplicantInput {
   declaredDob: string; // YYYY-MM-DD
   mrzLine1: string;
   mrzLine2: string;
+  /**
+   * Market whose minimum-age rule applies (age-gate policy lookup).
+   * Omit for the policy default; an unconfigured jurisdiction fails
+   * closed to the default and is named in the eligibility verdict.
+   */
+  jurisdiction?: string;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -74,6 +86,8 @@ export interface RefreshOutcomeInfo {
 export interface VerificationOutcome {
   case: KycCase;
   documentValid: boolean;
+  /** Document-expiry and jurisdiction age-gate verdict for this check. */
+  eligibility: DocumentEligibility;
   screening: ScreeningResult;
   /** Cross-case duplicate/velocity signals for this application. */
   duplicates: DuplicateReport;
@@ -161,6 +175,8 @@ export class KycEngine {
   readonly audit = new AuditLog();
   readonly cases: CaseStore;
   readonly duplicates: DuplicateIndex;
+  /** Resolved document-expiry / age-gate policy for this engine. */
+  readonly ageGatePolicy: AgeGatePolicy;
   /** Rule-based transaction monitoring over post-onboarding activity. */
   readonly txMonitor: TransactionMonitor;
   private decisionVersions = new Map<string, number>();
@@ -178,8 +194,11 @@ export class KycEngine {
       refreshPolicy?: Partial<RefreshPolicy>;
       /** Transaction-monitoring thresholds; partial merges over sample defaults. */
       txMonitoring?: TxMonitoringPolicyInput;
+      /** Minimum-age / expiry-warning policy; partial merges over defaults. */
+      ageGatePolicy?: AgeGatePolicyInput;
     } = {},
   ) {
+    this.ageGatePolicy = resolveAgeGatePolicy(opts.ageGatePolicy);
     this.cases = new CaseStore(this.audit, opts.reviewSlaMs, opts.refreshPolicy);
     this.duplicates = new DuplicateIndex(opts.duplicates);
     this.txMonitor = new TransactionMonitor(this.cases, this.audit, opts.txMonitoring);
@@ -850,8 +869,13 @@ export class KycEngine {
 
     const mrz = parseTd3Mrz(input.mrzLine1, input.mrzLine2);
     const birthDate = expandMrzDate(mrz.dateOfBirth, "birth", now);
-    const expiry = expandMrzDate(mrz.expiryDate, "expiry", now);
-    const expired = isDocumentExpired(expiry, now);
+    const eligibility = evaluateMrzEligibility(mrz, {
+      now,
+      policy: this.ageGatePolicy,
+      jurisdiction: input.jurisdiction,
+    });
+    const expired = eligibility.documentStatus === "expired";
+    this.cases.recordEligibility(kycCase.id, eligibility);
     this.audit.append(
       kycCase.id,
       "document_checked",
@@ -859,6 +883,17 @@ export class KycEngine {
         documentValid: mrz.valid,
         failedChecks: mrz.checks.filter((c) => !c.ok).map((c) => c.field),
         expired,
+        eligibility: {
+          eligible: eligibility.eligible,
+          ageYears: eligibility.ageYears,
+          minimumAgeYears: eligibility.minimumAgeYears,
+          jurisdiction: eligibility.jurisdiction,
+          minimumAgeSource: eligibility.minimumAgeSource,
+          documentStatus: eligibility.documentStatus,
+          daysToExpiry: eligibility.daysToExpiry,
+          documentValidThrough: eligibility.documentValidThrough,
+          reasonCodes: eligibility.reasonCodes,
+        },
       },
       now,
     );
@@ -921,9 +956,13 @@ export class KycEngine {
     const risk = assessRisk({
       documentValid: mrz.valid,
       documentExpired: expired,
-      daysToExpiry: daysUntilExpiry(expiry, now),
+      daysToExpiry: eligibility.daysToExpiry,
+      expiringSoonDays: this.ageGatePolicy.expiringSoonDays,
       screeningScore: topHit?.score ?? 0,
-      ageYears: ageInYears(birthDate, now),
+      ageYears: eligibility.ageYears,
+      minimumAgeYears: eligibility.minimumAgeYears,
+      unknownJurisdiction:
+        eligibility.minimumAgeSource === "unknown_jurisdiction_default",
       nameConsistency: nameSimilarity(input.declaredName, docName).score,
       dobConsistent: dobIso === input.declaredDob,
       duplicateDocument: hasSignal("DUPLICATE_DOCUMENT"),
@@ -946,6 +985,7 @@ export class KycEngine {
     return {
       case: this.cases.get(kycCase.id),
       documentValid: mrz.valid,
+      eligibility,
       screening,
       duplicates,
       risk,

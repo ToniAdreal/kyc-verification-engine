@@ -13,6 +13,7 @@ export type ReasonCode =
   | "SCREENING_HIT_HIGH"
   | "SCREENING_HIT_MEDIUM"
   | "UNDERAGE"
+  | "UNKNOWN_JURISDICTION_DEFAULT_APPLIED"
   | "NAME_MISMATCH"
   | "DOB_MISMATCH"
   | "DUPLICATE_DOCUMENT"
@@ -32,6 +33,12 @@ export interface RiskSignals {
   /** Highest screening score in [0,1], 0 when no hit. */
   screeningScore: number;
   ageYears: number;
+  /** Jurisdiction minimum age the age gate applied; default 18. */
+  minimumAgeYears?: number;
+  /** Expiry warning window in days, boundary inclusive; default 90. */
+  expiringSoonDays?: number;
+  /** Age gate fell back to the default for an unconfigured jurisdiction. */
+  unknownJurisdiction?: boolean;
   /** Declared-vs-document name similarity in [0,1]. */
   nameConsistency: number;
   dobConsistent: boolean;
@@ -54,6 +61,7 @@ export const RISK_WEIGHTS = {
   screeningHigh: 60,
   screeningMedium: 30,
   underage: 40,
+  unknownJurisdiction: 10,
   nameMismatch: 25,
   dobMismatch: 20,
   duplicateDocument: 40,
@@ -67,12 +75,16 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
 
   if (!signals.documentValid) add("DOC_CHECK_FAILED", RISK_WEIGHTS.docCheckFailed);
   if (signals.documentExpired) add("DOC_EXPIRED", RISK_WEIGHTS.docExpired);
-  else if (signals.daysToExpiry < 90) add("DOC_EXPIRING_SOON", RISK_WEIGHTS.docExpiringSoon);
+  else if (signals.daysToExpiry <= (signals.expiringSoonDays ?? 90))
+    add("DOC_EXPIRING_SOON", RISK_WEIGHTS.docExpiringSoon);
 
   if (signals.screeningScore >= 0.95) add("SCREENING_HIT_HIGH", RISK_WEIGHTS.screeningHigh);
   else if (signals.screeningScore >= 0.85) add("SCREENING_HIT_MEDIUM", RISK_WEIGHTS.screeningMedium);
 
-  if (signals.ageYears < 18) add("UNDERAGE", RISK_WEIGHTS.underage);
+  if (signals.ageYears < (signals.minimumAgeYears ?? 18))
+    add("UNDERAGE", RISK_WEIGHTS.underage);
+  if (signals.unknownJurisdiction)
+    add("UNKNOWN_JURISDICTION_DEFAULT_APPLIED", RISK_WEIGHTS.unknownJurisdiction);
   if (signals.nameConsistency < 0.8) add("NAME_MISMATCH", RISK_WEIGHTS.nameMismatch);
   if (!signals.dobConsistent) add("DOB_MISMATCH", RISK_WEIGHTS.dobMismatch);
   if (signals.duplicateDocument) add("DUPLICATE_DOCUMENT", RISK_WEIGHTS.duplicateDocument);

@@ -4,7 +4,8 @@ A zero-runtime-dependency TypeScript engine for KYC / identity-verification
 workflows: document authenticity checks, sanctions & PEP name screening,
 weighted risk scoring, a case state machine with manual review and SLA
 tracking, ongoing-monitoring watchlist re-screening, KYB business
-verification with beneficial-ownership (UBO) aggregation, risk-tiered
+verification with beneficial-ownership (UBO) aggregation,
+document-expiry and jurisdiction age-gate eligibility, risk-tiered
 periodic re-KYC refresh with stale-verification blocking, rule-based
 transaction monitoring with linked alert cases, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
@@ -20,6 +21,22 @@ account is approved.
   Chinese resident ID numbers validated with the ISO 7064 MOD 11-2 check
   character, with birth-date and gender extraction; expiry evaluation with
   days-to-expiry.
+- **Document expiry & age gate** — eligibility verdicts over the MRZ
+  dates: a document is valid through its printed expiry date inclusive
+  and expired the day after (`DOCUMENT_EXPIRED`), expiry inside a
+  configurable warning window (default 90 days, boundary inclusive)
+  warns into risk scoring (`DOCUMENT_EXPIRING_SOON`), and age is
+  completed years with the exact minimum-age birthday passing and
+  leap-day birthdays pinned to 1 March in non-leap years. The minimum
+  age is jurisdiction-configurable (default 18, per-jurisdiction
+  overrides injected via `ageGatePolicy`); an unconfigured jurisdiction
+  fails closed to the default and is named
+  (`UNKNOWN_JURISDICTION_DEFAULT_APPLIED`, scored in risk and carried
+  in the decision webhook). The verdict lands on the outcome and the
+  case (`outcome.eligibility` / `case.eligibility`), and re-KYC
+  validity is capped by the document: when the document expires before
+  the risk tier runs out, `refreshDueAt` is the document's
+  valid-through instant, not the later tier instant.
 - **Name screening (AML)** — sanctions/PEP screening over a local, versioned
   watchlist: Unicode normalization, token containment, and Levenshtein
   similarity, so transliteration and word-order variants still hit. Every
@@ -111,7 +128,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 120 behavior tests
+npm test        # 138 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -129,6 +146,8 @@ const outcome = engine.verify({
   mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
 });
 // outcome.case.state: "APPROVED" | "MANUAL_REVIEW" | "REJECTED"
+// outcome.eligibility: { eligible, ageYears, minimumAgeYears,
+//   documentStatus: "valid" | "expiring_soon" | "expired", reasonCodes[] }
 // outcome.risk: { score, band, reasons[] }
 // outcome.webhook: signed payload + headers, ready to POST
 // outcome.duplicates: cross-case duplicate/velocity signals for this case
@@ -141,6 +160,24 @@ const again = engine.verify(sameApplicant, later);
 // again.case.state: "MANUAL_REVIEW"
 // again.duplicates.signals: [{ code: "DUPLICATE_DOCUMENT", matchedCaseIds: ["case_1"], ... }]
 engine.markLegitimateReapplication(again.case.id, "reviewer-7"); // audited; cluster resolved
+```
+
+Minimum age is a jurisdiction rule, injected as policy; the applicant
+declares the market whose rule applies:
+
+```ts
+const gated = new KycEngine(wl, secret, {
+  ageGatePolicy: {
+    defaultMinimumAgeYears: 18,
+    jurisdictionMinimumAgeYears: { US: 21 },
+    expiringSoonDays: 90,
+  },
+});
+const usOutcome = gated.verify({ ...applicant, jurisdiction: "US" }, now);
+// A 20-year-old: eligibility.ageGate "underage" (minimum 21),
+// risk reason UNDERAGE, case MANUAL_REVIEW.
+// jurisdiction "ZZ" (unconfigured): default 18 applies and the verdict
+// names UNKNOWN_JURISDICTION_DEFAULT_APPLIED instead of assuming a rule.
 ```
 
 When the watchlist updates, the approved book is re-screened against
@@ -191,16 +228,18 @@ Verification validity is risk-tiered and refresh is scheduled, not
 assumed:
 
 ```ts
-// Anna approved 2011-01-01 at low risk: refreshDueAt 2014-01-01.
+// Anna approved 2011-01-01 at low risk: the 36-month tier would run to
+// 2014-01-01, but her document expires 2012-04-15, so refreshDueAt is
+// capped at the document's valid-through instant, 2012-04-16.
 // (Custom tiers: new KycEngine(wl, secret, { refreshPolicy:
 //   { lowMonths: 12, mediumMonths: 6, highMonths: 3 } }))
-const tick = engine.tickRefresh(new Date(Date.UTC(2014, 0, 1)));
+const tick = engine.tickRefresh(new Date(Date.UTC(2012, 3, 16)));
 // tick.newlyDueCaseIds: [caseId]; case state REFRESH_DUE
 // tick.webhooks[0]: signed kyc.refresh_due, refreshDueAt in payload,
 //   idempotency key derived from case + decision version + due instant
 
 engine.verificationStatus(caseId, dueDate);
-// { status: "STALE", state: "REFRESH_DUE", refreshDueAt: "2014-01-01...", ... }
+// { status: "STALE", state: "REFRESH_DUE", refreshDueAt: "2012-04-16...", ... }
 engine.assertVerificationCurrent(caseId, dueDate); // throws StaleVerificationError
 
 const refreshed = engine.refreshCase(caseId, applicantInput, dueDate);
@@ -262,6 +301,11 @@ engine.txMonitoringReport(now);
   forgets prior applications unless the caller persists fingerprints.
 - Risk weights and band thresholds are a transparent, testable starting
   point, not a regulatory policy; tune them against your own labeled data.
+- Expiry/age-gate checks are **MRZ text-level date validation**, not
+  document-authenticity or age-estimation: they prove the printed dates
+  satisfy the configured policy. The default minimum age (18), the
+  90-day warning window, and any jurisdiction overrides are sample
+  configuration, not a statement of any jurisdiction's actual law.
 - Periodic refresh scheduling is a **caller-advanced logical clock**
   (`tickRefresh(now)`), not a real timer or cron, and the default
   36/12/6-month tiers are a sample risk-based policy, not a
@@ -284,7 +328,7 @@ engine.txMonitoringReport(now);
 
 ## Tests
 
-120 behavior tests cover MRZ/ID check-digit verification and tamper
+138 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -292,7 +336,12 @@ diffing and delta re-screening (full-screen equivalence, case reopening,
 version-keyed webhook idempotency, cleared-hit non-auto-restore and
 reviewer-confirmed restoration), screening
 hits/aliases/transliteration, risk-band boundaries,
-state-machine legality, review-queue SLA behavior, audit-chain tamper
+document-expiry and age-gate eligibility (exact-birthday and leap-day
+boundaries, jurisdiction overrides with unknown-jurisdiction
+fail-closed naming, expiry-date-inclusive validity and warning-window
+edges, impossible-date rejection, refresh-due capping by document
+expiry, engine routing for underage/expired/unknown-jurisdiction
+applicants), state-machine legality, review-queue SLA behavior, audit-chain tamper
 detection and replay, webhook signing/idempotency, liveness protocol
 verdicts, KYB beneficial-ownership aggregation (exactly-25% UBO
 identification, direct + indirect path summing, fail-closed ownership

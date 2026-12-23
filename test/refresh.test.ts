@@ -101,7 +101,10 @@ describe("validity windows by risk band", () => {
     const { eng } = engine();
     const out = approveAnna(eng);
     expect(out.case.verifiedAt?.toISOString()).toBe("2011-01-01T00:00:00.000Z");
-    expect(out.case.refreshDueAt?.toISOString()).toBe("2014-01-01T00:00:00.000Z");
+    // Low tier would run to 2014-01-01, but the specimen document expires
+    // 2012-04-15: validity is capped at the document's valid-through
+    // instant (expiry date + 1 day), so re-KYC falls due then.
+    expect(out.case.refreshDueAt?.toISOString()).toBe("2012-04-16T00:00:00.000Z");
 
     // Medium-risk application lands in manual review; a reviewer approval
     // grants the medium tier from the approval instant.
@@ -121,7 +124,9 @@ describe("refresh-due scheduling and stale verdicts", () => {
   it("tick before due is a no-op; tick at the exact due instant fires REFRESH_DUE", () => {
     const { eng } = engine();
     const out = approveAnna(eng);
-    const due = new Date(Date.UTC(2014, 0, 1));
+    // Document-capped due instant (specimen expiry 2012-04-15 + 1 day),
+    // earlier than the low-risk tier's 2014-01-01.
+    const due = new Date(Date.UTC(2012, 3, 16));
 
     const early = eng.tickRefresh(new Date(due.getTime() - 1));
     expect(early.newlyDueCaseIds).toEqual([]);
@@ -136,9 +141,9 @@ describe("refresh-due scheduling and stale verdicts", () => {
     expect(tick.webhooks).toHaveLength(1);
     const payload = tick.webhooks[0].payload;
     expect(payload.event).toBe("kyc.refresh_due");
-    expect(payload.refreshDueAt).toBe("2014-01-01T00:00:00.000Z");
+    expect(payload.refreshDueAt).toBe("2012-04-16T00:00:00.000Z");
     expect(payload.idempotencyKey).toBe(
-      idempotencyKeyFor(out.case.id, payload.decisionVersion, undefined, "2014-01-01T00:00:00.000Z"),
+      idempotencyKeyFor(out.case.id, payload.decisionVersion, undefined, "2012-04-16T00:00:00.000Z"),
     );
     expect(verifyDecisionWebhook(SECRET, tick.webhooks[0].body, tick.webhooks[0].headers["x-kyc-signature"])).toBe(true);
     expect(eng.audit.forCase(out.case.id).map((e) => e.type)).toContain("refresh_due");
@@ -147,11 +152,11 @@ describe("refresh-due scheduling and stale verdicts", () => {
     expect(tick.report.dueCaseCount).toBe(1);
     expect(tick.report.staleCaseCount).toBe(1);
     expect(tick.report.overdueCaseCount).toBe(0);
-    const later = eng.refreshReport(new Date(Date.UTC(2014, 0, 2)));
+    const later = eng.refreshReport(new Date(Date.UTC(2012, 3, 17)));
     expect(later.overdueCaseIds).toEqual([out.case.id]);
 
     // Ticking again never re-fires for a case already due.
-    const again = eng.tickRefresh(new Date(Date.UTC(2014, 0, 3)));
+    const again = eng.tickRefresh(new Date(Date.UTC(2012, 3, 18)));
     expect(again.newlyDueCaseIds).toEqual([]);
     expect(again.webhooks).toEqual([]);
   });
@@ -159,7 +164,7 @@ describe("refresh-due scheduling and stale verdicts", () => {
   it("returns a named STALE verdict at/past due even before the tick, and the gate throws", () => {
     const { eng } = engine();
     const out = approveAnna(eng);
-    const due = new Date(Date.UTC(2014, 0, 1));
+    const due = new Date(Date.UTC(2012, 3, 16)); // document-capped due instant
 
     expect(eng.verificationStatus(out.case.id, new Date(due.getTime() - 1)).status).toBe("VALID");
     expect(eng.assertVerificationCurrent(out.case.id, NOW).status).toBe("VALID");
@@ -167,9 +172,9 @@ describe("refresh-due scheduling and stale verdicts", () => {
     const atDue = eng.verificationStatus(out.case.id, due); // tick has not run
     expect(atDue.status).toBe("STALE");
     expect(atDue.state).toBe("APPROVED");
-    expect(atDue.refreshDueAt).toBe("2014-01-01T00:00:00.000Z");
+    expect(atDue.refreshDueAt).toBe("2012-04-16T00:00:00.000Z");
 
-    const past = new Date(Date.UTC(2014, 0, 11));
+    const past = new Date(Date.UTC(2012, 3, 26));
     expect(eng.verificationStatus(out.case.id, past).overdueMs).toBe(10 * 24 * 60 * 60 * 1000);
     try {
       eng.assertVerificationCurrent(out.case.id, past);
@@ -177,7 +182,7 @@ describe("refresh-due scheduling and stale verdicts", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(StaleVerificationError);
       expect((err as StaleVerificationError).code).toBe("STALE_VERIFICATION");
-      expect((err as StaleVerificationError).refreshDueAt).toBe("2014-01-01T00:00:00.000Z");
+      expect((err as StaleVerificationError).refreshDueAt).toBe("2012-04-16T00:00:00.000Z");
     }
 
     // Never-approved cases are NOT_VERIFIED, not stale.
@@ -222,7 +227,9 @@ describe("refresh re-verification", () => {
       renewed: true,
     });
     expect(refreshed.case.verifiedAt?.toISOString()).toBe(due.toISOString());
-    expect(refreshed.case.refreshDueAt?.toISOString()).toBe("2013-01-01T00:00:00.000Z");
+    // Renewed low tier would run to 2013-01-01; the document cap
+    // (expiry 2012-04-15 + 1 day) governs instead.
+    expect(refreshed.case.refreshDueAt?.toISOString()).toBe("2012-04-16T00:00:00.000Z");
     expect(refreshed.webhook.payload.event).toBe("kyc.approved");
     expect(eng.verificationStatus(out.case.id, due).status).toBe("VALID");
 
@@ -267,11 +274,12 @@ describe("refresh re-verification", () => {
     expect(report.escalatedCaseCount).toBe(1);
     expect(report.riskMigrations).toEqual({ "low->medium": 1 });
 
-    // Reviewer approval grants the medium tier (6 months) from approval.
+    // Reviewer approval grants the medium tier (6 months) from approval,
+    // capped by the document's valid-through instant (2012-04-16).
     const approvedAt = new Date(Date.UTC(2012, 0, 15));
     eng.cases.transition(out.case.id, "APPROVED", { reason: "reviewer approved refresh", now: approvedAt });
     expect(eng.cases.get(out.case.id).verifiedRiskBand).toBe("medium");
-    expect(eng.cases.get(out.case.id).refreshDueAt?.toISOString()).toBe("2012-07-15T00:00:00.000Z");
+    expect(eng.cases.get(out.case.id).refreshDueAt?.toISOString()).toBe("2012-04-16T00:00:00.000Z");
     expect(eng.verificationStatus(out.case.id, approvedAt).status).toBe("VALID");
   });
 
@@ -356,7 +364,7 @@ describe("KYB refresh and monitoring interaction", () => {
   it("a watchlist hit while REFRESH_DUE escalates to REVIEW_REQUIRED; restore preserves the window", () => {
     const { eng } = engine();
     const out = approveAnna(eng);
-    const due = new Date(Date.UTC(2014, 0, 1));
+    const due = new Date(Date.UTC(2012, 3, 16)); // document-capped due instant
     eng.tickRefresh(due);
 
     const report = eng.updateWatchlistAndRescreen(

@@ -20,6 +20,10 @@ const outcome = engine.verify(
 
 console.log("case:", outcome.case.id, "state:", outcome.case.state);
 console.log("document valid:", outcome.documentValid);
+console.log("eligibility:", outcome.eligibility.eligible,
+  "age", outcome.eligibility.ageYears, ">=", outcome.eligibility.minimumAgeYears,
+  "document", outcome.eligibility.documentStatus,
+  "expires", outcome.eligibility.documentExpiryDate);
 console.log("screening hits:", outcome.screening.hits.length, "list:", outcome.screening.listVersion);
 console.log("risk:", outcome.risk.band, outcome.risk.score, outcome.risk.reasons);
 console.log("webhook:", outcome.webhook.payload.event, outcome.webhook.headers["x-kyc-signature"].slice(0, 24) + "…");
@@ -91,14 +95,17 @@ console.log("kyb case:", business.case.id, "state:", business.case.state,
   "webhook:", business.webhook.payload.event,
   "audit chain valid:", engine.audit.verifyChain());
 
-// Periodic re-KYC: both approved cases carry a low-risk 36-month validity
-// window from 2011-01-01. The scheduler tick at the due instant moves
-// them to REFRESH_DUE with signed kyc.refresh_due webhooks, dependent
-// queries report STALE, and Anna's refresh re-verification escalates to
-// manual review because her specimen document expired in 2012.
-const dueAt = new Date(Date.UTC(2014, 0, 1));
+// Periodic re-KYC: Anna's low-risk 36-month tier from 2011-01-01 would
+// run to 2014, but her specimen document expires 2012-04-15, so her
+// refresh-due instant is capped at the document's valid-through
+// instant (2012-04-16); the business case (no document cap) is not due
+// yet. The scheduler tick at her due instant moves her to REFRESH_DUE
+// with a signed kyc.refresh_due webhook, dependent queries report
+// STALE, and her refresh re-verification escalates to manual review
+// because the document is now expired.
+const dueAt = new Date(Date.UTC(2012, 3, 16));
 const tick = engine.tickRefresh(dueAt);
-console.log("refresh tick 2014-01-01: newly due", tick.newlyDueCaseIds,
+console.log("refresh tick 2012-04-16: newly due", tick.newlyDueCaseIds,
   "webhooks:", tick.webhooks.map((w) => w.payload.event),
   "stale:", tick.report.staleCaseCount);
 console.log("verification status:", engine.verificationStatus(outcome.case.id, dueAt).status,
