@@ -1,5 +1,5 @@
 {
-  "description": "Zero-dependency TypeScript KYC / identity-verification engine: ICAO 9303 MRZ and ISO 7064 document checks, sanctions/PEP name screening, weighted risk scoring, a case state machine with manual-review queue and SLA tracking, hash-chained audit trail, duplicate-identity and application-velocity detection, ongoing-monitoring watchlist delta re-screening with case reopening, KYB business verification with UBO ownership aggregation and director/UBO screening, document-expiry and jurisdiction age-gate eligibility (exact-birthday/leap-day boundaries, unknown-jurisdiction fail-closed default, refresh validity capped by document expiry), risk-tiered periodic re-KYC refresh with stale-verification blocking, rule-based transaction monitoring (velocity/structuring/dormant-burst/high-risk-counterparty rules opening linked alert cases with disposition audit), HMAC-signed decision webhooks, and a liveness challenge-response interface layer.",
+  "description": "Zero-dependency TypeScript KYC / identity-verification engine: ICAO 9303 MRZ and ISO 7064 document checks, sanctions/PEP name screening, weighted risk scoring, a case state machine with manual-review queue and SLA tracking, hash-chained audit trail, duplicate-identity and application-velocity detection, ongoing-monitoring watchlist delta re-screening with case reopening, KYB business verification with UBO ownership aggregation and director/UBO screening, document-expiry and jurisdiction age-gate eligibility (exact-birthday/leap-day boundaries, unknown-jurisdiction fail-closed default, refresh validity capped by document expiry), risk-tiered periodic re-KYC refresh with stale-verification blocking, rule-based transaction monitoring (velocity/structuring/dormant-burst/high-risk-counterparty rules opening linked alert cases with disposition audit), adverse-media screening (categorized, severity-graded, capped aggregate scoring) and source-of-funds consistency checks (income-multiple plausibility, windfall exemption, fail-closed declarations), HMAC-signed decision webhooks, and a liveness challenge-response interface layer.",
   "devDependencies": {
     "@types/node": "^26.6.12",
     "typescript": "^5.6.0",
@@ -40,7 +40,9 @@
     "alert-management",
     "age-verification",
     "document-expiry",
-    "age-gate"
+    "age-gate",
+    "adverse-media",
+    "source-of-funds"
   ],
   "license": "MIT",
   "main": "dist/index.js",

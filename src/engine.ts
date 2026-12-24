@@ -54,6 +54,13 @@ import {
   type TxMonitoringReport,
 } from "./txmonitoring.js";
 import {
+  AdverseMediaIndex,
+  assessSourceOfFunds,
+  type AdverseMediaEntry,
+  type AmlAssessment,
+  type SourceOfFundsDeclaration,
+} from "./aml.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -71,6 +78,12 @@ export interface ApplicantInput {
    * closed to the default and is named in the eligibility verdict.
    */
   jurisdiction?: string;
+  /**
+   * Declared source of funds; when present it is consistency-checked
+   * against declared income and scored (see aml.ts). Omit when the
+   * product does not collect it yet: no declaration, no signal.
+   */
+  sourceOfFunds?: SourceOfFundsDeclaration;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -89,6 +102,8 @@ export interface VerificationOutcome {
   /** Document-expiry and jurisdiction age-gate verdict for this check. */
   eligibility: DocumentEligibility;
   screening: ScreeningResult;
+  /** Adverse-media hits + source-of-funds verdict for this application. */
+  aml: AmlAssessment;
   /** Cross-case duplicate/velocity signals for this application. */
   duplicates: DuplicateReport;
   risk: RiskAssessment;
@@ -179,6 +194,9 @@ export class KycEngine {
   readonly ageGatePolicy: AgeGatePolicy;
   /** Rule-based transaction monitoring over post-onboarding activity. */
   readonly txMonitor: TransactionMonitor;
+  /** Injected adverse-media feed; empty until entries are supplied. */
+  readonly adverseMedia: AdverseMediaIndex;
+  private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
   private escalatedCaseCount = 0;
@@ -196,8 +214,14 @@ export class KycEngine {
       txMonitoring?: TxMonitoringPolicyInput;
       /** Minimum-age / expiry-warning policy; partial merges over defaults. */
       ageGatePolicy?: AgeGatePolicyInput;
+      /** Adverse-media entries from the caller's media feed. */
+      adverseMedia?: AdverseMediaEntry[];
+      /** Adverse-media name-match threshold in [0,1]; default 0.85. */
+      adverseMediaThreshold?: number;
     } = {},
   ) {
+    this.adverseMedia = new AdverseMediaIndex(opts.adverseMedia ?? []);
+    this.adverseMediaThreshold = opts.adverseMediaThreshold ?? 0.85;
     this.ageGatePolicy = resolveAgeGatePolicy(opts.ageGatePolicy);
     this.cases = new CaseStore(this.audit, opts.reviewSlaMs, opts.refreshPolicy);
     this.duplicates = new DuplicateIndex(opts.duplicates);
@@ -915,6 +939,39 @@ export class KycEngine {
       listVersion: screening.listVersion,
     });
 
+    // AML surfaces beside the watchlist: categorized adverse-media
+    // screening over the injected feed, and source-of-funds consistency
+    // when the applicant declared one. Both land on the case, in the
+    // audit chain, in risk scoring, and (via reason codes) in the
+    // decision webhook.
+    const aml: AmlAssessment = {
+      adverseMedia: this.adverseMedia.screen(docName, this.adverseMediaThreshold),
+      sourceOfFunds: input.sourceOfFunds ? assessSourceOfFunds(input.sourceOfFunds) : null,
+    };
+    this.cases.recordAml(kycCase.id, aml);
+    this.audit.append(
+      kycCase.id,
+      "aml_screening_completed",
+      {
+        adverseMediaHits: aml.adverseMedia.hits.map((h) => ({
+          entryId: h.entryId,
+          category: h.category,
+          severity: h.severity,
+          points: h.points,
+        })),
+        adverseMediaPoints: aml.adverseMedia.points,
+        sourceOfFunds: aml.sourceOfFunds
+          ? {
+              category: aml.sourceOfFunds.category,
+              consistent: aml.sourceOfFunds.consistent,
+              signals: aml.sourceOfFunds.signals.map((s) => s.code),
+              amountToIncomeRatio: aml.sourceOfFunds.amountToIncomeRatio,
+            }
+          : null,
+      },
+      now,
+    );
+
     const dobIso = birthDate.toISOString().slice(0, 10);
 
     // Cross-case duplicate/velocity check. Only fingerprints enter the
@@ -968,6 +1025,9 @@ export class KycEngine {
       duplicateDocument: hasSignal("DUPLICATE_DOCUMENT"),
       possibleDuplicatePerson: hasSignal("POSSIBLE_DUPLICATE_PERSON"),
       velocityHigh: hasSignal("VELOCITY_HIGH"),
+      adverseMediaPoints: aml.adverseMedia.points,
+      adverseMediaTopSeverity: aml.adverseMedia.topSeverity,
+      sourceOfFundsSignals: aml.sourceOfFunds?.signals,
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
@@ -987,6 +1047,7 @@ export class KycEngine {
       documentValid: mrz.valid,
       eligibility,
       screening,
+      aml,
       duplicates,
       risk,
       webhook,

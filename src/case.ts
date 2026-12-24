@@ -12,6 +12,7 @@ import {
 } from "./refresh.js";
 import { capRefreshDueAt, type DocumentEligibility } from "./eligibility.js";
 import type { RiskAssessment, RiskBand } from "./risk.js";
+import type { AmlAssessment } from "./aml.js";
 
 export type CaseState =
   | "PENDING"
@@ -92,6 +93,11 @@ export interface KycCase {
    * refresh-due instant so validity never outlives the document.
    */
   documentValidThrough: Date | null;
+  /**
+   * Adverse-media hits + source-of-funds verdict from the last
+   * verification; null until an individual verification runs.
+   */
+  aml: AmlAssessment | null;
 }
 
 export class CaseStore {
@@ -128,6 +134,7 @@ export class CaseStore {
       verifiedRiskBand: null,
       eligibility: null,
       documentValidThrough: null,
+      aml: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -198,6 +205,11 @@ export class CaseStore {
     const c = this.get(id);
     c.eligibility = eligibility;
     c.documentValidThrough = new Date(eligibility.documentValidThrough);
+  }
+
+  /** Record the adverse-media / source-of-funds verdict on the case. */
+  recordAml(id: string, aml: AmlAssessment): void {
+    this.get(id).aml = aml;
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {

@@ -7,7 +7,8 @@ tracking, ongoing-monitoring watchlist re-screening, KYB business
 verification with beneficial-ownership (UBO) aggregation,
 document-expiry and jurisdiction age-gate eligibility, risk-tiered
 periodic re-KYC refresh with stale-verification blocking, rule-based
-transaction monitoring with linked alert cases, a tamper-evident audit
+transaction monitoring with linked alert cases, adverse-media screening
+and source-of-funds consistency checks, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -107,6 +108,25 @@ account is approved.
   cleared alert grants no verification validity), and
   `txMonitoringReport` counts per-rule hits, disposition rate, and mean
   disposition time. Malformed transactions fail closed.
+- **Adverse media & source of funds (AML)** — categorized media entries
+  (financial-crime / fraud / corruption / terrorism-financing /
+  regulatory-penalty / other) with severity grading are injected as a
+  feed (`adverseMedia` engine option) and screened with the same name
+  matching as the watchlist. Each hit scores category weight x severity
+  multiplier (a high-severity financial-crime hit is 30 x 1.5 = 45
+  points, routing to manual review on its own), the aggregate is capped
+  at 45 so many articles about one event cannot stack unbounded, and
+  the verdict lands on the outcome and case (`outcome.aml` /
+  `case.aml`), in the audit chain (`aml_screening_completed`), and in
+  the decision webhook as `ADVERSE_MEDIA_HIGH` / `_MEDIUM` / `_LOW`.
+  A declared source of funds (`sourceOfFunds` on the applicant) is
+  consistency-checked: income-derived categories (employment / business
+  / investment / savings) above 5x declared annual income are
+  `SOURCE_OF_FUNDS_INCONSISTENT` (exactly 5x passes), windfalls
+  (inheritance / gift / loan) are exempt from the income ratio, and
+  missing income, an `other` declaration, unknown categories, or
+  malformed amounts fail closed as named signals instead of silently
+  passing. No declaration and no media hit means zero AML points.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -128,7 +148,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 138 behavior tests
+npm test        # 151 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -278,6 +298,30 @@ engine.txMonitoringReport(now);
 //   dispositionRate, meanDispositionMs, openAlerts, ... }
 ```
 
+Adverse media and source of funds run inside the same verification:
+
+```ts
+const amlEngine = new KycEngine(wl, secret, {
+  adverseMedia: [
+    { id: "AM-1", name: "Anna Maria Eriksson", category: "financial-crime",
+      severity: "high", source: "SAMPLE" },
+  ],
+});
+const flagged = amlEngine.verify({
+  ...applicant,
+  sourceOfFunds: { category: "employment",
+                   amountMinor: 2_000_000_00,   // $2,000,000 declared
+                   annualIncomeMinor: 100_000_00 }, // on $100,000 income
+}, now);
+// flagged.case.state: "MANUAL_REVIEW"
+// flagged.aml.adverseMedia: 1 hit, 45 points (30 x 1.5, capped aggregate)
+// flagged.aml.sourceOfFunds: ratio 20x, SOURCE_OF_FUNDS_INCONSISTENT
+// flagged.webhook.payload.reasonCodes includes ADVERSE_MEDIA_HIGH and
+// SOURCE_OF_FUNDS_INCONSISTENT; both verdicts are on flagged.case.aml
+// and in the audit chain. An inheritance of the same size against the
+// same income is consistent (windfalls skip the income ratio).
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -319,6 +363,15 @@ engine.txMonitoringReport(now);
   sanctions-list lookup or payment-rail integration behind them, and
   window aggregates only sum same-currency, same-direction
   transactions held in memory.
+- Adverse-media screening is the **interface and scoring layer only**:
+  entries are injected by the caller and the bundled
+  `SAMPLE_ADVERSE_MEDIA` entries are synthetic. There is no real media
+  database behind it; production use requires a licensed adverse-media
+  feed, and name matching alone cannot prove a media subject is the
+  applicant (that is what manual review is for). Source-of-funds checks
+  compare **declared** amounts against **declared** income; they do not
+  verify either figure against bank or tax records, and the 5x
+  plausibility multiple is sample policy.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -328,7 +381,7 @@ engine.txMonitoringReport(now);
 
 ## Tests
 
-138 behavior tests cover MRZ/ID check-digit verification and tamper
+151 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -361,7 +414,11 @@ dormant-burst gap/amount boundaries and first-activity non-firing,
 high-risk counterparty categories, alert dedupe merging and
 post-window reopening, both disposition paths with reason-code audit
 and no validity granted on clear, disposition-rate / mean-disposition
-reporting, fail-closed malformed transactions and policy), and full
+reporting, fail-closed malformed transactions and policy), adverse-media screening and source-of-funds checks (category x severity
+point recomputation, aggregate cap, alias matching, fail-closed feed
+validation, exactly-5x income-multiple boundary, windfall exemption,
+unverifiable and malformed declarations, reason codes in risk / webhook /
+case / audit, zero increment when clean), and full
 engine flows (approve / review / reject).
 
 MIT

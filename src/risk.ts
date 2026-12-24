@@ -24,7 +24,12 @@ export type ReasonCode =
   | "DIRECTOR_SCREENING_HIT"
   | "UBO_SCREENING_HIT"
   | "UBO_UNVERIFIED"
-  | "NO_UBO_IDENTIFIED";
+  | "NO_UBO_IDENTIFIED"
+  | "ADVERSE_MEDIA_HIGH"
+  | "ADVERSE_MEDIA_MEDIUM"
+  | "ADVERSE_MEDIA_LOW"
+  | "SOURCE_OF_FUNDS_INCONSISTENT"
+  | "SOURCE_OF_FUNDS_UNVERIFIABLE";
 
 export interface RiskSignals {
   documentValid: boolean;
@@ -46,6 +51,15 @@ export interface RiskSignals {
   duplicateDocument?: boolean;
   possibleDuplicatePerson?: boolean;
   velocityHigh?: boolean;
+  /** Capped adverse-media points from aml.ts; absent/0 = no media hit. */
+  adverseMediaPoints?: number;
+  /** Highest adverse-media severity hit; names the reason code. */
+  adverseMediaTopSeverity?: "low" | "medium" | "high" | null;
+  /** Source-of-funds signals from aml.ts, points already weighted. */
+  sourceOfFundsSignals?: {
+    code: "SOURCE_OF_FUNDS_INCONSISTENT" | "SOURCE_OF_FUNDS_UNVERIFIABLE";
+    points: number;
+  }[];
 }
 
 export interface RiskAssessment {
@@ -90,6 +104,17 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
   if (signals.duplicateDocument) add("DUPLICATE_DOCUMENT", RISK_WEIGHTS.duplicateDocument);
   if (signals.possibleDuplicatePerson) add("POSSIBLE_DUPLICATE_PERSON", RISK_WEIGHTS.possibleDuplicatePerson);
   if (signals.velocityHigh) add("VELOCITY_HIGH", RISK_WEIGHTS.velocityHigh);
+
+  if (signals.adverseMediaPoints && signals.adverseMediaPoints > 0) {
+    const code: ReasonCode =
+      signals.adverseMediaTopSeverity === "high"
+        ? "ADVERSE_MEDIA_HIGH"
+        : signals.adverseMediaTopSeverity === "medium"
+          ? "ADVERSE_MEDIA_MEDIUM"
+          : "ADVERSE_MEDIA_LOW";
+    add(code, signals.adverseMediaPoints);
+  }
+  for (const s of signals.sourceOfFundsSignals ?? []) add(s.code, s.points);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
   const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";

@@ -12,4 +12,5 @@ export * from "./kyb.js";
 export * from "./refresh.js";
 export * from "./eligibility.js";
 export * from "./txmonitoring.js";
+export * from "./aml.js";
 export * from "./engine.js";
