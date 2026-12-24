@@ -7,8 +7,9 @@ tracking, ongoing-monitoring watchlist re-screening, KYB business
 verification with beneficial-ownership (UBO) aggregation,
 document-expiry and jurisdiction age-gate eligibility, risk-tiered
 periodic re-KYC refresh with stale-verification blocking, rule-based
-transaction monitoring with linked alert cases, adverse-media screening
-and source-of-funds consistency checks, a tamper-evident audit
+transaction monitoring with linked alert cases, adverse-media screening,
+source-of-funds consistency checks, proof-of-address verification
+(recency, holder-name and jurisdiction consistency), a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -127,6 +128,26 @@ account is approved.
   missing income, an `other` declaration, unknown categories, or
   malformed amounts fail closed as named signals instead of silently
   passing. No declaration and no media hit means zero AML points.
+- **Proof of address** — the second onboarding document (utility bill /
+  bank statement / government letter / tax letter by default; lease
+  agreements and employer letters are known types a jurisdiction may
+  opt into) is checked three ways: recency inside a configurable window
+  (default 90 calendar days, boundary inclusive — issued exactly 90 days
+  ago passes, 91 does not; per-jurisdiction overrides injected via
+  `proofOfAddressPolicy`), holder-name consistency against the identity
+  document under the same normalization/similarity engine as screening
+  (diacritics and word order pass, a different person signals
+  `PROOF_OF_ADDRESS_NAME_MISMATCH`), and address-country fit against the
+  declared jurisdiction (`PROOF_OF_ADDRESS_COUNTRY_MISMATCH`). Unknown
+  document types, types the jurisdiction does not accept, future-dated
+  or impossible issue dates, and missing holder/address/country fields
+  all fail closed as named signals (`PROOF_OF_ADDRESS_TYPE_NOT_ACCEPTED`
+  / `PROOF_OF_ADDRESS_UNVERIFIABLE`); independent defects stack. The
+  verdict lands on the outcome and case (`outcome.proofOfAddress` /
+  `case.proofOfAddress`), in the audit chain
+  (`proof_of_address_checked`, verdict only — the street address is
+  never audited), and in the decision webhook. No proof supplied means
+  a null verdict and zero points.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -148,7 +169,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 151 behavior tests
+npm test        # 166 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -322,6 +343,34 @@ const flagged = amlEngine.verify({
 // same income is consistent (windfalls skip the income ratio).
 ```
 
+Proof of address is the second onboarding document, checked for
+recency, holder name, and jurisdiction fit:
+
+```ts
+const poaEngine = new KycEngine(wl, secret, {
+  ageGatePolicy: { jurisdictionMinimumAgeYears: { GB: 18 } },
+  proofOfAddressPolicy: { jurisdictionMaxAgeDays: { GB: 180 } }, // GB: 180-day window
+});
+const withBill = poaEngine.verify({
+  ...applicant,
+  jurisdiction: "GB",
+  proofOfAddress: {
+    documentType: "utility-bill",
+    issuedAt: "2010-09-03",          // 120 days before 2011-01-01
+    holderName: "Anna Maria Eriksson",
+    addressLine: "12 Sample Street", // presence-checked, never audited
+    country: "GB",
+  },
+}, now);
+// withBill.case.state: "APPROVED" — 120 days is inside GB's 180-day
+// window (the 90-day default would signal PROOF_OF_ADDRESS_EXPIRED and
+// route to MANUAL_REVIEW). withBill.proofOfAddress: { accepted: true,
+// ageDays: 120, maxAgeDays: 180, maxAgeSource: "jurisdiction", ... }.
+// A bill in someone else's name, a DE address for a GB application, an
+// unknown document type, or a future-dated bill each fail closed with
+// their own reason code in risk, case, audit, and webhook.
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -372,6 +421,13 @@ const flagged = amlEngine.verify({
   compare **declared** amounts against **declared** income; they do not
   verify either figure against bank or tax records, and the 5x
   plausibility multiple is sample policy.
+- Proof-of-address checks validate **structured fields extracted from
+  the document** (type, issue date, holder name, country). They do not
+  authenticate the document: no OCR, issuer verification, or forgery
+  detection sits behind them, and the default 90-day window and accepted
+  types are sample policy, not any jurisdiction's actual rule. The
+  street address is presence-checked only and never written to the
+  audit log.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -381,7 +437,7 @@ const flagged = amlEngine.verify({
 
 ## Tests
 
-151 behavior tests cover MRZ/ID check-digit verification and tamper
+166 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -418,7 +474,14 @@ reporting, fail-closed malformed transactions and policy), adverse-media screeni
 point recomputation, aggregate cap, alias matching, fail-closed feed
 validation, exactly-5x income-multiple boundary, windfall exemption,
 unverifiable and malformed declarations, reason codes in risk / webhook /
-case / audit, zero increment when clean), and full
+case / audit, zero increment when clean), proof-of-address verification
+(exactly-90-day recency boundary and one-day-older expiry, jurisdiction
+recency and accepted-type overrides, holder-name mismatch with
+diacritic/word-order variants passing, country mismatch, unknown and
+unaccepted document types failing closed, future/impossible issue
+dates, stacked-defect point recomputation, policy validation, verdict
+in outcome / case / audit / webhook with the street address never
+audited, null verdict when no proof is supplied), and full
 engine flows (approve / review / reject).
 
 MIT

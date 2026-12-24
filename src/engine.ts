@@ -61,6 +61,14 @@ import {
   type SourceOfFundsDeclaration,
 } from "./aml.js";
 import {
+  assessProofOfAddress,
+  resolveProofOfAddressPolicy,
+  type ProofOfAddressAssessment,
+  type ProofOfAddressDocument,
+  type ProofOfAddressPolicy,
+  type ProofOfAddressPolicyInput,
+} from "./proof-of-address.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -84,6 +92,14 @@ export interface ApplicantInput {
    * product does not collect it yet: no declaration, no signal.
    */
   sourceOfFunds?: SourceOfFundsDeclaration;
+  /**
+   * Proof-of-address document (utility bill, bank statement, ...). When
+   * present it is checked for recency, holder-name consistency against
+   * the identity document, and country fit against `jurisdiction`
+   * (see proof-of-address.ts). Omit when the product does not collect
+   * it yet: no document, no signal.
+   */
+  proofOfAddress?: ProofOfAddressDocument;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -104,6 +120,8 @@ export interface VerificationOutcome {
   screening: ScreeningResult;
   /** Adverse-media hits + source-of-funds verdict for this application. */
   aml: AmlAssessment;
+  /** Proof-of-address verdict; null when none was supplied. */
+  proofOfAddress: ProofOfAddressAssessment | null;
   /** Cross-case duplicate/velocity signals for this application. */
   duplicates: DuplicateReport;
   risk: RiskAssessment;
@@ -196,6 +214,8 @@ export class KycEngine {
   readonly txMonitor: TransactionMonitor;
   /** Injected adverse-media feed; empty until entries are supplied. */
   readonly adverseMedia: AdverseMediaIndex;
+  /** Resolved proof-of-address recency / accepted-type policy. */
+  readonly proofOfAddressPolicy: ProofOfAddressPolicy;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -218,8 +238,11 @@ export class KycEngine {
       adverseMedia?: AdverseMediaEntry[];
       /** Adverse-media name-match threshold in [0,1]; default 0.85. */
       adverseMediaThreshold?: number;
+      /** Proof-of-address recency / accepted types; partial merges. */
+      proofOfAddressPolicy?: ProofOfAddressPolicyInput;
     } = {},
   ) {
+    this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
     this.adverseMedia = new AdverseMediaIndex(opts.adverseMedia ?? []);
     this.adverseMediaThreshold = opts.adverseMediaThreshold ?? 0.85;
     this.ageGatePolicy = resolveAgeGatePolicy(opts.ageGatePolicy);
@@ -972,6 +995,39 @@ export class KycEngine {
       now,
     );
 
+    // Proof of address: recency, holder-name consistency against the
+    // identity document, and country fit against the declared
+    // jurisdiction. The verdict lands on the case and in risk scoring;
+    // the audit entry carries the verdict, never the street address.
+    const proofOfAddress = input.proofOfAddress
+      ? assessProofOfAddress(input.proofOfAddress, {
+          identityName: docName,
+          jurisdiction: input.jurisdiction,
+          now,
+          policy: this.proofOfAddressPolicy,
+        })
+      : null;
+    if (proofOfAddress) {
+      this.cases.recordProofOfAddress(kycCase.id, proofOfAddress);
+      this.audit.append(
+        kycCase.id,
+        "proof_of_address_checked",
+        {
+          documentType: proofOfAddress.documentType,
+          accepted: proofOfAddress.accepted,
+          ageDays: proofOfAddress.ageDays,
+          maxAgeDays: proofOfAddress.maxAgeDays,
+          maxAgeSource: proofOfAddress.maxAgeSource,
+          nameSimilarity: proofOfAddress.nameSimilarity,
+          country: proofOfAddress.country,
+          jurisdiction: proofOfAddress.jurisdiction,
+          signals: proofOfAddress.signals.map((s) => s.code),
+          points: proofOfAddress.points,
+        },
+        now,
+      );
+    }
+
     const dobIso = birthDate.toISOString().slice(0, 10);
 
     // Cross-case duplicate/velocity check. Only fingerprints enter the
@@ -1028,6 +1084,7 @@ export class KycEngine {
       adverseMediaPoints: aml.adverseMedia.points,
       adverseMediaTopSeverity: aml.adverseMedia.topSeverity,
       sourceOfFundsSignals: aml.sourceOfFunds?.signals,
+      proofOfAddressSignals: proofOfAddress?.signals,
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
@@ -1048,6 +1105,7 @@ export class KycEngine {
       eligibility,
       screening,
       aml,
+      proofOfAddress,
       duplicates,
       risk,
       webhook,

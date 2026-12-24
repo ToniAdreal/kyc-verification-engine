@@ -29,7 +29,12 @@ export type ReasonCode =
   | "ADVERSE_MEDIA_MEDIUM"
   | "ADVERSE_MEDIA_LOW"
   | "SOURCE_OF_FUNDS_INCONSISTENT"
-  | "SOURCE_OF_FUNDS_UNVERIFIABLE";
+  | "SOURCE_OF_FUNDS_UNVERIFIABLE"
+  | "PROOF_OF_ADDRESS_EXPIRED"
+  | "PROOF_OF_ADDRESS_NAME_MISMATCH"
+  | "PROOF_OF_ADDRESS_COUNTRY_MISMATCH"
+  | "PROOF_OF_ADDRESS_TYPE_NOT_ACCEPTED"
+  | "PROOF_OF_ADDRESS_UNVERIFIABLE";
 
 export interface RiskSignals {
   documentValid: boolean;
@@ -58,6 +63,16 @@ export interface RiskSignals {
   /** Source-of-funds signals from aml.ts, points already weighted. */
   sourceOfFundsSignals?: {
     code: "SOURCE_OF_FUNDS_INCONSISTENT" | "SOURCE_OF_FUNDS_UNVERIFIABLE";
+    points: number;
+  }[];
+  /** Proof-of-address signals from proof-of-address.ts, pre-weighted. */
+  proofOfAddressSignals?: {
+    code:
+      | "PROOF_OF_ADDRESS_EXPIRED"
+      | "PROOF_OF_ADDRESS_NAME_MISMATCH"
+      | "PROOF_OF_ADDRESS_COUNTRY_MISMATCH"
+      | "PROOF_OF_ADDRESS_TYPE_NOT_ACCEPTED"
+      | "PROOF_OF_ADDRESS_UNVERIFIABLE";
     points: number;
   }[];
 }
@@ -115,6 +130,7 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
     add(code, signals.adverseMediaPoints);
   }
   for (const s of signals.sourceOfFundsSignals ?? []) add(s.code, s.points);
+  for (const s of signals.proofOfAddressSignals ?? []) add(s.code, s.points);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
   const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";

@@ -13,6 +13,7 @@ import {
 import { capRefreshDueAt, type DocumentEligibility } from "./eligibility.js";
 import type { RiskAssessment, RiskBand } from "./risk.js";
 import type { AmlAssessment } from "./aml.js";
+import type { ProofOfAddressAssessment } from "./proof-of-address.js";
 
 export type CaseState =
   | "PENDING"
@@ -98,6 +99,11 @@ export interface KycCase {
    * verification; null until an individual verification runs.
    */
   aml: AmlAssessment | null;
+  /**
+   * Proof-of-address verdict from the last verification; null when the
+   * applicant supplied no proof of address.
+   */
+  proofOfAddress: ProofOfAddressAssessment | null;
 }
 
 export class CaseStore {
@@ -135,6 +141,7 @@ export class CaseStore {
       eligibility: null,
       documentValidThrough: null,
       aml: null,
+      proofOfAddress: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -210,6 +217,11 @@ export class CaseStore {
   /** Record the adverse-media / source-of-funds verdict on the case. */
   recordAml(id: string, aml: AmlAssessment): void {
     this.get(id).aml = aml;
+  }
+
+  /** Record the proof-of-address verdict on the case. */
+  recordProofOfAddress(id: string, proofOfAddress: ProofOfAddressAssessment): void {
+    this.get(id).proofOfAddress = proofOfAddress;
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {
