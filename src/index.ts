@@ -14,4 +14,5 @@ export * from "./eligibility.js";
 export * from "./txmonitoring.js";
 export * from "./aml.js";
 export * from "./proof-of-address.js";
+export * from "./four-eyes.js";
 export * from "./engine.js";

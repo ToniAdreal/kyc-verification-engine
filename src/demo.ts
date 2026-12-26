@@ -161,3 +161,27 @@ console.log("alert disposed:", disposed.id, disposed.status,
   "case state:", engine.cases.get(disposed.caseId).state,
   "report:", engine.txMonitoringReport(new Date(Date.UTC(2014, 0, 3))),
   "audit chain valid:", engine.audit.verifyChain());
+
+// Maker-checker (four-eyes): the escalated refresh case sits in manual
+// review at a band that requires dual control. The maker proposes a
+// rejection; confirming their own proposal is refused (segregation of
+// duties), and only a second reviewer makes the decision take effect.
+const proposal = engine.fourEyes.proposeDecision(
+  refreshed.case.id,
+  "analyst-1",
+  "REJECTED",
+  "document expired at refresh; new document required",
+  dueAt,
+);
+console.log("four-eyes proposal:", proposal.id, proposal.decision,
+  "maker:", proposal.maker, "case state:", engine.cases.get(refreshed.case.id).state);
+try {
+  engine.fourEyes.confirmDecision(refreshed.case.id, "analyst-1", dueAt);
+} catch (err) {
+  console.log("self-confirm refused:", (err as Error).name, "-", (err as Error).message);
+}
+const confirmed = engine.fourEyes.confirmDecision(refreshed.case.id, "lead-2", dueAt);
+console.log("four-eyes confirmed:", confirmed.id, "checker:", confirmed.checker,
+  "case state:", engine.cases.get(refreshed.case.id).state,
+  "report:", engine.fourEyes.report(dueAt),
+  "audit chain valid:", engine.audit.verifyChain());

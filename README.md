@@ -9,7 +9,8 @@ document-expiry and jurisdiction age-gate eligibility, risk-tiered
 periodic re-KYC refresh with stale-verification blocking, rule-based
 transaction monitoring with linked alert cases, adverse-media screening,
 source-of-funds consistency checks, proof-of-address verification
-(recency, holder-name and jurisdiction consistency), a tamper-evident audit
+(recency, holder-name and jurisdiction consistency), maker-checker
+(four-eyes) dual control over manual decisions, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -155,6 +156,26 @@ account is approved.
 - **Case workflow** — `PENDING → DOCUMENT_CHECK → SCREENING → APPROVED /
   MANUAL_REVIEW / REJECTED` state machine; illegal transitions are
   rejected; manual-review queue is oldest-first with SLA breach detection.
+- **Maker-checker (four-eyes) review** — segregation of duties over
+  manual decisions (`engine.fourEyes`): a maker proposes an
+  approval/rejection with a reason and the case does not move until a
+  *different* checker confirms it — self-confirmation is refused,
+  including case/whitespace identity variants (`SEGREGATION_OF_DUTIES`).
+  Policy is risk-tiered (default: medium/high bands dual-controlled,
+  unknown band fails closed, low band single-reviewer; injectable via
+  `fourEyesPolicy`, including narrowing dual control to approvals
+  only), and `decideDirectly` is refused with `FOUR_EYES_REQUIRED`
+  wherever policy demands a checker, so the control cannot be bypassed
+  through the single-reviewer path. One live proposal per case;
+  checkers can send a proposal back with a note, makers can withdraw
+  their own, and proposals expire after a configurable TTL (default
+  72h, expiry instant already expired) so a stale proposal cannot be
+  confirmed against moved-on evidence. Every step lands in the audit
+  chain (`four_eyes_proposed` / `_confirmed` / `_rejected` /
+  `_withdrawn` / `_expired`), both identities are written into the
+  case decision reason, and `checkerQueue` / `report` expose the
+  checker work queue, outcome counts, and mean maker-to-checker
+  latency.
 - **Audit trail** — append-only, hash-chained audit log covering every
   transition and score; chain verification detects tampering, and replay
   reconstructs a case's final state.
@@ -169,7 +190,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 166 behavior tests
+npm test        # 182 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -371,6 +392,25 @@ const withBill = poaEngine.verify({
 // their own reason code in risk, case, audit, and webhook.
 ```
 
+Manual decisions on medium/high-band cases are dual-controlled:
+
+```ts
+// flagged.case is in MANUAL_REVIEW at medium band: one analyst cannot
+// decide it alone.
+engine.fourEyes.decideDirectly(caseId, "analyst-1", "APPROVED", "looks fine");
+// throws FourEyesError FOUR_EYES_REQUIRED
+
+engine.fourEyes.proposeDecision(caseId, "analyst-1", "APPROVED",
+  "documents verified; media hit is a namesake", now);
+// case still MANUAL_REVIEW; proposal in engine.fourEyes.checkerQueue(now)
+engine.fourEyes.confirmDecision(caseId, "analyst-1", now);
+// throws SEGREGATION_OF_DUTIES — the maker cannot check their own work
+engine.fourEyes.confirmDecision(caseId, "lead-2", now);
+// case APPROVED, decision reason names maker + checker, both audited.
+// A checker can instead rejectProposal(caseId, "lead-2", note) to send
+// it back; proposals expire after 72h by default (fourEyesPolicy).
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -428,6 +468,11 @@ const withBill = poaEngine.verify({
   types are sample policy, not any jurisdiction's actual rule. The
   street address is presence-checked only and never written to the
   audit log.
+- Maker-checker identities are **caller-supplied reviewer strings**;
+  there is no user directory, authentication, or role system behind
+  them, so segregation of duties is only as strong as the identity
+  strings the calling system passes in. The default medium/high-band
+  dual control and 72-hour proposal TTL are sample policy.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -437,7 +482,7 @@ const withBill = poaEngine.verify({
 
 ## Tests
 
-166 behavior tests cover MRZ/ID check-digit verification and tamper
+182 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -481,7 +526,14 @@ diacritic/word-order variants passing, country mismatch, unknown and
 unaccepted document types failing closed, future/impossible issue
 dates, stacked-defect point recomputation, policy validation, verdict
 in outcome / case / audit / webhook with the street address never
-audited, null verdict when no proof is supplied), and full
+audited, null verdict when no proof is supplied), maker-checker
+four-eyes review (segregation-of-duties refusal including identity
+variants, checker send-back and re-proposal, maker-only withdrawal,
+one-live-proposal rule, TTL expiry-instant boundary, direct-decision
+gate for medium/high/unknown bands with low-band single-reviewer path,
+narrowed approvals-only policy, fail-closed policy/identity/reason
+validation, checker-queue ordering and outcome/latency reporting,
+REVIEW_REQUIRED cases, engine integration), and full
 engine flows (approve / review / reject).
 
 MIT

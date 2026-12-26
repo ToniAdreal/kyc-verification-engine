@@ -69,6 +69,10 @@ import {
   type ProofOfAddressPolicyInput,
 } from "./proof-of-address.js";
 import {
+  MakerCheckerReview,
+  type FourEyesPolicyInput,
+} from "./four-eyes.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -216,6 +220,12 @@ export class KycEngine {
   readonly adverseMedia: AdverseMediaIndex;
   /** Resolved proof-of-address recency / accepted-type policy. */
   readonly proofOfAddressPolicy: ProofOfAddressPolicy;
+  /**
+   * Maker-checker (four-eyes) control over manual decisions: medium/
+   * high-band cases need a second reviewer to confirm a proposed
+   * approval/rejection (see four-eyes.ts).
+   */
+  readonly fourEyes: MakerCheckerReview;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -240,6 +250,8 @@ export class KycEngine {
       adverseMediaThreshold?: number;
       /** Proof-of-address recency / accepted types; partial merges. */
       proofOfAddressPolicy?: ProofOfAddressPolicyInput;
+      /** Maker-checker bands/decisions/proposal TTL; partial merges. */
+      fourEyesPolicy?: FourEyesPolicyInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -249,6 +261,7 @@ export class KycEngine {
     this.cases = new CaseStore(this.audit, opts.reviewSlaMs, opts.refreshPolicy);
     this.duplicates = new DuplicateIndex(opts.duplicates);
     this.txMonitor = new TransactionMonitor(this.cases, this.audit, opts.txMonitoring);
+    this.fourEyes = new MakerCheckerReview(this.cases, this.audit, opts.fourEyesPolicy);
   }
 
   /**
