@@ -185,3 +185,39 @@ console.log("four-eyes confirmed:", confirmed.id, "checker:", confirmed.checker,
   "case state:", engine.cases.get(refreshed.case.id).state,
   "report:", engine.fourEyes.report(dueAt),
   "audit chain valid:", engine.audit.verifyChain());
+
+// Shared-device signal: a second, different identity applying from the
+// same device fingerprint scores SHARED_DEVICE (20 points for the first
+// other identity — below the review band alone, since households share
+// devices). Only the hash prefix is ever exposed; the raw fingerprint
+// is neither stored nor audited.
+const deviceEngine = new KycEngine(watchlist, "demo-webhook-secret");
+const firstOnDevice = deviceEngine.verify(
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+    deviceFingerprint: "demo-device-fingerprint-001",
+  },
+  now,
+);
+console.log("first identity on device:", firstOnDevice.case.id, firstOnDevice.case.state,
+  "device signals:", firstOnDevice.device?.signals.map((s) => s.code),
+  "hash prefix:", firstOnDevice.device?.deviceHashPrefix);
+const secondOnDevice = deviceEngine.verify(
+  {
+    declaredName: "Jonas Lindqvist",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOLINDQVIST<<JONAS<<<<<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "X1234567<7UTO7408122F1204159ZE184226B<<<<<18",
+    deviceFingerprint: "demo-device-fingerprint-001",
+  },
+  now,
+);
+console.log("second identity on same device:", secondOnDevice.case.id, secondOnDevice.case.state,
+  "device signals:", secondOnDevice.device?.signals.map((s) => s.code),
+  "points:", secondOnDevice.device?.points,
+  "other identities:", secondOnDevice.device?.distinctOtherIdentityCount,
+  "report:", deviceEngine.devices.report(now),
+  "audit chain valid:", deviceEngine.audit.verifyChain());

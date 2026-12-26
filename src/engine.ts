@@ -73,6 +73,11 @@ import {
   type FourEyesPolicyInput,
 } from "./four-eyes.js";
 import {
+  SharedDeviceIndex,
+  type DeviceAssessment,
+  type SharedDeviceOptions,
+} from "./device.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -104,6 +109,15 @@ export interface ApplicantInput {
    * it yet: no document, no signal.
    */
   proofOfAddress?: ProofOfAddressDocument;
+  /**
+   * Opaque device fingerprint from the caller's device-intelligence
+   * SDK. When present it is HMAC-hashed and checked for shared-device
+   * linkage against other identities (see device.ts); the raw value is
+   * never stored or audited. Omit when the product does not collect
+   * it yet: no fingerprint, no signal. A supplied-but-unusable value
+   * fails closed as DEVICE_FINGERPRINT_UNVERIFIABLE.
+   */
+  deviceFingerprint?: string;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -128,6 +142,8 @@ export interface VerificationOutcome {
   proofOfAddress: ProofOfAddressAssessment | null;
   /** Cross-case duplicate/velocity signals for this application. */
   duplicates: DuplicateReport;
+  /** Shared-device verdict; null when no fingerprint was supplied. */
+  device: DeviceAssessment | null;
   risk: RiskAssessment;
   webhook: SignedWebhook;
   /** Present only when this outcome came from refreshCase(). */
@@ -226,6 +242,8 @@ export class KycEngine {
    * approval/rejection (see four-eyes.ts).
    */
   readonly fourEyes: MakerCheckerReview;
+  /** Shared-device fingerprint index (hashed fingerprints only). */
+  readonly devices: SharedDeviceIndex;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -252,6 +270,8 @@ export class KycEngine {
       proofOfAddressPolicy?: ProofOfAddressPolicyInput;
       /** Maker-checker bands/decisions/proposal TTL; partial merges. */
       fourEyesPolicy?: FourEyesPolicyInput;
+      /** Shared-device pepper / velocity / retention options. */
+      device?: SharedDeviceOptions;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -262,6 +282,7 @@ export class KycEngine {
     this.duplicates = new DuplicateIndex(opts.duplicates);
     this.txMonitor = new TransactionMonitor(this.cases, this.audit, opts.txMonitoring);
     this.fourEyes = new MakerCheckerReview(this.cases, this.audit, opts.fourEyesPolicy);
+    this.devices = new SharedDeviceIndex(opts.device);
   }
 
   /**
@@ -273,6 +294,19 @@ export class KycEngine {
     const resolved = this.duplicates.resolveCase(caseId);
     if (resolved) {
       this.audit.append(caseId, "duplicate_resolved", { reviewer }, now);
+    }
+    return resolved;
+  }
+
+  /**
+   * Reviewer confirms a case's device is a legitimate shared household:
+   * SHARED_DEVICE stops firing for that device (rejected-identity
+   * linkage and device velocity still count). Written to the audit log.
+   */
+  markSharedDeviceHousehold(caseId: string, reviewer: string, now = new Date()): boolean {
+    const resolved = this.devices.resolveCase(caseId);
+    if (resolved) {
+      this.audit.append(caseId, "device_shared_resolved", { reviewer }, now);
     }
     return resolved;
   }
@@ -1077,6 +1111,45 @@ export class KycEngine {
       },
       now,
     );
+    // Shared-device check, keyed by the same hashed person key so the
+    // same person on their own device never counts as sharing. Only
+    // the hash prefix is audited; the raw fingerprint never is.
+    let device: DeviceAssessment | null = null;
+    if (input.deviceFingerprint !== undefined) {
+      device = this.devices.check(
+        {
+          deviceFingerprint: input.deviceFingerprint,
+          personKey,
+          ...(previousBand !== null ? { excludeCaseId: kycCase.id } : {}),
+        },
+        now,
+      );
+      if (device.usable) {
+        const recordInput = {
+          caseId: kycCase.id,
+          deviceFingerprint: input.deviceFingerprint,
+          personKey,
+          state: "SCREENING" as const,
+        };
+        if (previousBand !== null) this.devices.recordOrUpdate(recordInput, now);
+        else this.devices.record(recordInput, now);
+      }
+      this.cases.recordDevice(kycCase.id, device);
+      this.audit.append(
+        kycCase.id,
+        "device_checked",
+        {
+          usable: device.usable,
+          deviceHashPrefix: device.deviceHashPrefix,
+          distinctOtherIdentityCount: device.distinctOtherIdentityCount,
+          applicationCountInWindow: device.applicationCountInWindow,
+          signals: device.signals.map((s) => s.code),
+          matchedCaseIds: device.signals.flatMap((s) => s.matchedCaseIds),
+          points: device.points,
+        },
+        now,
+      );
+    }
     const hasSignal = (code: string) => duplicates.signals.some((s) => s.code === code);
 
     const risk = assessRisk({
@@ -1098,6 +1171,7 @@ export class KycEngine {
       adverseMediaTopSeverity: aml.adverseMedia.topSeverity,
       sourceOfFundsSignals: aml.sourceOfFunds?.signals,
       proofOfAddressSignals: proofOfAddress?.signals,
+      deviceSignals: device?.signals,
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
@@ -1107,6 +1181,7 @@ export class KycEngine {
     });
 
     this.duplicates.updateState(kycCase.id, this.cases.get(kycCase.id).state);
+    this.devices.updateState(kycCase.id, this.cases.get(kycCase.id).state);
 
     const webhook = this.emitDecision(kycCase.id, event, risk.band, risk.reasons.map((r) => r.code), now);
     const refresh =
@@ -1120,6 +1195,7 @@ export class KycEngine {
       aml,
       proofOfAddress,
       duplicates,
+      device,
       risk,
       webhook,
       ...(refresh ? { refresh } : {}),

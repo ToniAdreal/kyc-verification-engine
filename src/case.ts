@@ -13,6 +13,7 @@ import {
 import { capRefreshDueAt, type DocumentEligibility } from "./eligibility.js";
 import type { RiskAssessment, RiskBand } from "./risk.js";
 import type { AmlAssessment } from "./aml.js";
+import type { DeviceAssessment } from "./device.js";
 import type { ProofOfAddressAssessment } from "./proof-of-address.js";
 
 export type CaseState =
@@ -104,6 +105,11 @@ export interface KycCase {
    * applicant supplied no proof of address.
    */
   proofOfAddress: ProofOfAddressAssessment | null;
+  /**
+   * Shared-device verdict from the last verification; null when the
+   * applicant supplied no device fingerprint.
+   */
+  device: DeviceAssessment | null;
 }
 
 export class CaseStore {
@@ -142,6 +148,7 @@ export class CaseStore {
       documentValidThrough: null,
       aml: null,
       proofOfAddress: null,
+      device: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -222,6 +229,11 @@ export class CaseStore {
   /** Record the proof-of-address verdict on the case. */
   recordProofOfAddress(id: string, proofOfAddress: ProofOfAddressAssessment): void {
     this.get(id).proofOfAddress = proofOfAddress;
+  }
+
+  /** Record the shared-device verdict on the case. */
+  recordDevice(id: string, device: DeviceAssessment): void {
+    this.get(id).device = device;
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {

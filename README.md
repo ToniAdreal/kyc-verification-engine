@@ -10,7 +10,8 @@ periodic re-KYC refresh with stale-verification blocking, rule-based
 transaction monitoring with linked alert cases, adverse-media screening,
 source-of-funds consistency checks, proof-of-address verification
 (recency, holder-name and jurisdiction consistency), maker-checker
-(four-eyes) dual control over manual decisions, a tamper-evident audit
+(four-eyes) dual control over manual decisions, shared-device
+fingerprint linkage across identities, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -149,6 +150,29 @@ account is approved.
   (`proof_of_address_checked`, verdict only — the street address is
   never audited), and in the decision webhook. No proof supplied means
   a null verdict and zero points.
+- **Shared-device fingerprint signal** — an opaque device fingerprint
+  from the caller's device-intelligence SDK (`deviceFingerprint` on the
+  applicant) is HMAC-hashed (raw value never stored or audited; only a
+  12-char hash prefix is exposed) and joined to the hashed person key,
+  so the account-farm pattern duplicate detection cannot see — many
+  *different* identities on one device — becomes a reason-coded signal.
+  `SHARED_DEVICE` scales with distinct other identities (20 points for
+  the first, +10 each, capped at 40: one household member sharing a
+  tablet stays below the review band alone, a farm routes to review);
+  the same person on their own device never fires it. A different
+  identity previously rejected on the device links at 40
+  (`SHARED_DEVICE_REJECTED_IDENTITY`), a burst of applications from one
+  device trips `DEVICE_VELOCITY_HIGH` (default 5 in 24h, current
+  included), and a supplied-but-unusable fingerprint fails closed as
+  `DEVICE_FINGERPRINT_UNVERIFIABLE` instead of silently passing or
+  colliding into one shared bucket. A reviewer-confirmed shared
+  household (`markSharedDeviceHousehold`) stops `SHARED_DEVICE` for
+  that device while rejected linkage and velocity still count. The
+  verdict lands on the outcome and case (`outcome.device` /
+  `case.device`), in the audit chain (`device_checked`, prefix only),
+  and in the decision webhook; no fingerprint supplied means a null
+  verdict and zero points. `engine.devices.report()` counts tracked /
+  shared / resolved devices and lists the worst by distinct identities.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -190,7 +214,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 182 behavior tests
+npm test        # 195 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -468,6 +492,13 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   types are sample policy, not any jurisdiction's actual rule. The
   street address is presence-checked only and never written to the
   audit log.
+- The shared-device signal is **hash equality over an opaque
+  caller-supplied fingerprint**, not device fingerprinting itself: no
+  canvas/WebGL/font collection, bot detection, or emulator detection
+  sits behind it, and a shared device is a risk signal, never proof of
+  fraud (households, workplaces, and carrier-grade NAT share devices
+  legitimately). The index is in-memory and bounded like the duplicate
+  index.
 - Maker-checker identities are **caller-supplied reviewer strings**;
   there is no user directory, authentication, or role system behind
   them, so segregation of duties is only as strong as the identity
@@ -482,7 +513,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-182 behavior tests cover MRZ/ID check-digit verification and tamper
+195 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -533,7 +564,14 @@ one-live-proposal rule, TTL expiry-instant boundary, direct-decision
 gate for medium/high/unknown bands with low-band single-reviewer path,
 narrowed approvals-only policy, fail-closed policy/identity/reason
 validation, checker-queue ordering and outcome/latency reporting,
-REVIEW_REQUIRED cases, engine integration), and full
+REVIEW_REQUIRED cases, engine integration), shared-device fingerprint
+linkage (first-other-identity below review band, same-person reuse
+never firing, distinct-identity point scaling and cap,
+rejected-identity linkage routing, device-velocity threshold and
+window edges, supplied-but-unusable fingerprint failing closed without
+becoming a shared bucket, household resolution suppressing only
+SHARED_DEVICE, retention pruning, hash-prefix-only snapshot/audit/report,
+null verdict when no fingerprint is supplied), and full
 engine flows (approve / review / reject).
 
 MIT
