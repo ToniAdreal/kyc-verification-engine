@@ -61,6 +61,11 @@ export interface RescreenCaseResult {
   clearedHitEntryIds: string[];
   /** Full hit set under the new version, derived incrementally. */
   resultingHitEntryIds: string[];
+  /**
+   * Resulting hits suppressed by a reviewer false-positive clearance
+   * (set by the engine; deltaRescreen itself never suppresses).
+   */
+  suppressedHitEntryIds?: string[];
 }
 
 export interface DeltaRescreenResult {

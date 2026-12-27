@@ -11,7 +11,8 @@ transaction monitoring with linked alert cases, adverse-media screening,
 source-of-funds consistency checks, proof-of-address verification
 (recency, holder-name and jurisdiction consistency), maker-checker
 (four-eyes) dual control over manual decisions, shared-device
-fingerprint linkage across identities, a tamper-evident audit
+fingerprint linkage across identities, screening false-positive
+clearance with scoped expiring suppression, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -46,6 +47,32 @@ account is approved.
   similarity, so transliteration and word-order variants still hit. Every
   hit carries evidence (matched entry, score, matched tokens, edit
   distance) and the list version used. Lists hot-reload with a new version.
+- **Screening false-positive clearance** — a reviewer who dispositions
+  a watchlist hit as a namesake (`engine.clearScreeningHit(caseId,
+  entryId, reviewer, reasonCode)`, reason codes
+  `NAMESAKE_DIFFERENT_PERSON` / `DOB_MISMATCH` / `DOCUMENT_EVIDENCE` /
+  `LIST_ENTRY_ERROR`) registers a clearance scoped to the person's
+  hashed identity key plus a fingerprint of the entry's content, so
+  the same hit stops scoring on reapplication, periodic re-KYC, and
+  watchlist re-screening instead of reopening a case every time.
+  Suppression is narrow by construction: a different person with the
+  same name, a new matching entry, and the same entry after its
+  content changes all still hit and score. Suppressed hits stay
+  visible by name (`outcome.suppressedScreeningHits`, with clearance
+  id, reviewer, and expiry) and are recorded in the audit chain
+  (`screening_hit_cleared` / `screening_clearance_expired`); they are
+  never silently dropped. Clearances expire (default 180 days,
+  `clearance.defaultTtlDays` / per-clearance `ttlDays`; the expiry
+  instant itself is already void) and the hit scores again at the
+  next screening. Clearing is fail-closed: the case must actually
+  carry the recorded hit and the entry must be on the current list.
+  `engine.clearanceReport()` counts active / expired / expiring-soon
+  clearances and active clearances per reviewer. Worked example: Anna
+  Maria Eriksson hits sanctions entry `WL-100` at 0.90 and routes to
+  manual review; a reviewer clears it as a namesake and approves her.
+  When the list updates with `WL-100` unchanged she stays approved;
+  if `WL-100` gains an alias (content change) the clearance no longer
+  applies and her case reopens for a fresh look.
 - **Duplicate & velocity detection** — a bounded cross-case index keyed by
   HMAC document fingerprints (document numbers are never stored in
   plaintext) and normalized name + date-of-birth person keys. A document
@@ -499,6 +526,16 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   fraud (households, workplaces, and carrier-grade NAT share devices
   legitimately). The index is in-memory and bounded like the duplicate
   index.
+- A false-positive clearance is an **operations disposition record,
+  not a watchlist modification**: it asserts only that a named
+  reviewer judged this person not to be this entry, under the entry
+  content fingerprinted at clearance time. The registry is in-memory
+  like the duplicate/device indexes, expiry is enforced lazily at the
+  next screening of that person (an unchanged entry in a delta
+  re-screen is not re-screened, so expiry bites at the next full
+  verification or changed-entry delta), and KYB director/UBO name
+  screening carries no person key, so clearances do not apply there.
+  The 180-day default lifetime is sample policy.
 - Maker-checker identities are **caller-supplied reviewer strings**;
   there is no user directory, authentication, or role system behind
   them, so segregation of duties is only as strong as the identity
@@ -513,7 +550,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-195 behavior tests cover MRZ/ID check-digit verification and tamper
+210 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -571,7 +608,14 @@ rejected-identity linkage routing, device-velocity threshold and
 window edges, supplied-but-unusable fingerprint failing closed without
 becoming a shared bucket, household resolution suppressing only
 SHARED_DEVICE, retention pruning, hash-prefix-only snapshot/audit/report,
-null verdict when no fingerprint is supplied), and full
+null verdict when no fingerprint is supplied), screening
+false-positive clearance (scoped suppression named in the outcome and
+excluded from scoring, same-name different-person and new-entry hits
+still scoring, entry-content change voiding the clearance, expiry
+instant already void with one-time audit, clearance report counts,
+fail-closed clearing of hits the case does not carry, changed-entry
+re-screen reopening vs unchanged-entry non-reopening, stale-record
+full re-screen suppression), and full
 engine flows (approve / review / reject).
 
 MIT

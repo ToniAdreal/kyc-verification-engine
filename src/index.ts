@@ -16,4 +16,5 @@ export * from "./aml.js";
 export * from "./proof-of-address.js";
 export * from "./four-eyes.js";
 export * from "./device.js";
+export * from "./clearance.js";
 export * from "./engine.js";

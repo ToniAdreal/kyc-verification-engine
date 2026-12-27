@@ -73,6 +73,13 @@ import {
   type FourEyesPolicyInput,
 } from "./four-eyes.js";
 import {
+  ScreeningClearanceRegistry,
+  type ClearanceReasonCode,
+  type ClearanceReport,
+  type ScreeningClearance,
+  type SuppressedHit,
+} from "./clearance.js";
+import {
   SharedDeviceIndex,
   type DeviceAssessment,
   type SharedDeviceOptions,
@@ -136,6 +143,12 @@ export interface VerificationOutcome {
   /** Document-expiry and jurisdiction age-gate verdict for this check. */
   eligibility: DocumentEligibility;
   screening: ScreeningResult;
+  /**
+   * Watchlist hits suppressed by a reviewer's false-positive
+   * clearance for this person: named and visible, excluded from
+   * risk scoring (see clearance.ts).
+   */
+  suppressedScreeningHits: SuppressedHit[];
   /** Adverse-media hits + source-of-funds verdict for this application. */
   aml: AmlAssessment;
   /** Proof-of-address verdict; null when none was supplied. */
@@ -217,6 +230,8 @@ export interface WatchlistRescreenReport {
   fullRescreenCaseCount: number;
   newHitCaseCount: number;
   reopenedCaseCount: number;
+  /** Cases whose resulting hits included clearance-suppressed entries. */
+  suppressedHitCaseCount: number;
   clearedCaseCount: number;
   durationMs: number;
   results: RescreenCaseResult[];
@@ -244,6 +259,12 @@ export class KycEngine {
   readonly fourEyes: MakerCheckerReview;
   /** Shared-device fingerprint index (hashed fingerprints only). */
   readonly devices: SharedDeviceIndex;
+  /**
+   * False-positive clearance registry: reviewer dispositions that
+   * suppress a cleared namesake hit on later screenings (scoped to
+   * person + entry content, expiring; see clearance.ts).
+   */
+  readonly clearances: ScreeningClearanceRegistry;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -272,6 +293,8 @@ export class KycEngine {
       fourEyesPolicy?: FourEyesPolicyInput;
       /** Shared-device pepper / velocity / retention options. */
       device?: SharedDeviceOptions;
+      /** False-positive clearance default lifetime in days (default 180). */
+      clearance?: { defaultTtlDays?: number };
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -283,6 +306,10 @@ export class KycEngine {
     this.txMonitor = new TransactionMonitor(this.cases, this.audit, opts.txMonitoring);
     this.fourEyes = new MakerCheckerReview(this.cases, this.audit, opts.fourEyesPolicy);
     this.devices = new SharedDeviceIndex(opts.device);
+    this.clearances = new ScreeningClearanceRegistry({
+      defaultTtlDays: opts.clearance?.defaultTtlDays,
+      audit: this.audit,
+    });
   }
 
   /**
@@ -309,6 +336,62 @@ export class KycEngine {
       this.audit.append(caseId, "device_shared_resolved", { reviewer }, now);
     }
     return resolved;
+  }
+
+  /**
+   * Reviewer dispositions a screening hit as a false positive (e.g. a
+   * namesake): the clearance is registered against this case's hashed
+   * identity and the entry's current content, the hit leaves the
+   * case's recorded hit set, and later screenings of the same person
+   * suppress exactly this entry until the clearance expires or the
+   * entry content changes. Refused (fail closed) when the case has no
+   * such recorded hit, the entry is not on the current list, or the
+   * case has no identity record to scope the clearance to.
+   */
+  clearScreeningHit(
+    caseId: string,
+    entryId: string,
+    reviewer: string,
+    reasonCode: ClearanceReasonCode,
+    opts: { ttlDays?: number; now?: Date } = {},
+  ): ScreeningClearance {
+    const now = opts.now ?? new Date();
+    const c = this.cases.get(caseId);
+    if (!c.screeningHitEntryIds.includes(entryId)) {
+      throw new Error(
+        `case ${caseId} has no recorded screening hit ${entryId}; clearance refused`,
+      );
+    }
+    const entry = this.watchlist.snapshotEntries().find((e) => e.id === entryId);
+    if (!entry) {
+      throw new Error(`watchlist entry ${entryId} is not on the current list; clearance refused`);
+    }
+    const personKey = this.duplicates.snapshot().find((r) => r.caseId === caseId)?.personKey;
+    if (!personKey) {
+      throw new Error(`case ${caseId} has no identity record; clearance refused`);
+    }
+    const record = this.clearances.clearHit({
+      caseId,
+      personKey,
+      entry,
+      listVersion: this.watchlist.version,
+      reviewer,
+      reasonCode,
+      ttlDays: opts.ttlDays,
+      now,
+    });
+    this.cases.recordScreening(caseId, {
+      screenedName: c.screenedName ?? c.applicantName,
+      hitEntryIds: c.screeningHitEntryIds.filter((id) => id !== entryId),
+      listVersion: c.screeningListVersion ?? this.watchlist.version,
+      clearedHitEntryIds: [...new Set([...c.clearedHitEntryIds, entryId])],
+    });
+    return record;
+  }
+
+  /** False-positive clearance book: active / expired / expiring soon. */
+  clearanceReport(now = new Date(), expiringWithinDays = 30): ClearanceReport {
+    return this.clearances.report(now, expiringWithinDays);
   }
 
   /**
@@ -619,6 +702,40 @@ export class KycEngine {
     }
     results.sort((a, b) => a.caseId.localeCompare(b.caseId, undefined, { numeric: true }));
 
+    // False-positive clearances apply to re-screening too: a cleared
+    // namesake hit whose entry content is unchanged under the new
+    // version is suppressed (named on the result, never reopening the
+    // case); a changed entry or a new entry still counts.
+    const nextEntriesById = new Map(next.entries.map((e) => [e.id, e]));
+    const personKeyByCase = new Map(
+      this.duplicates.snapshot().map((r) => [r.caseId, r.personKey]),
+    );
+    for (const result of results) {
+      const personKey = personKeyByCase.get(result.caseId);
+      if (!personKey || result.resultingHitEntryIds.length === 0) continue;
+      const hits = result.resultingHitEntryIds.map((entryId) => {
+        const deltaHit = result.deltaHits.find((h) => h.entryId === entryId);
+        return (
+          deltaHit ?? {
+            entryId,
+            matchedName: nextEntriesById.get(entryId)?.name ?? entryId,
+            category: nextEntriesById.get(entryId)?.category ?? "sanctions",
+            score: 0,
+            matchedTokens: [],
+            editDistance: 0,
+          }
+        );
+      });
+      const partitioned = this.clearances.partition(personKey, hits, nextEntriesById, now);
+      if (partitioned.suppressedHits.length === 0) continue;
+      const suppressedIds = partitioned.suppressedHits.map((s) => s.hit.entryId);
+      result.suppressedHitEntryIds = suppressedIds;
+      result.resultingHitEntryIds = result.resultingHitEntryIds.filter(
+        (id) => !suppressedIds.includes(id),
+      );
+      result.newHitEntryIds = result.newHitEntryIds.filter((id) => !suppressedIds.includes(id));
+    }
+
     this.watchlist.load(next.entries.map((e) => ({ ...e })), next.version);
 
     const webhooks: SignedWebhook[] = [];
@@ -645,6 +762,7 @@ export class KycEngine {
           newHitEntryIds: result.newHitEntryIds,
           clearedHitEntryIds: result.clearedHitEntryIds,
           resultingHitEntryIds: result.resultingHitEntryIds,
+          suppressedHitEntryIds: result.suppressedHitEntryIds ?? [],
         },
         now,
       );
@@ -683,6 +801,8 @@ export class KycEngine {
       fullRescreenCaseCount: staleSubjects.length,
       newHitCaseCount: results.filter((r) => r.newHitEntryIds.length > 0).length,
       reopenedCaseCount,
+      suppressedHitCaseCount: results.filter((r) => (r.suppressedHitEntryIds?.length ?? 0) > 0)
+        .length,
       clearedCaseCount: results.filter((r) => r.clearedHitEntryIds.length > 0).length,
       durationMs: performance.now() - started,
       results,
@@ -994,18 +1114,31 @@ export class KycEngine {
 
     this.cases.transition(kycCase.id, "SCREENING", { now });
     const docName = `${mrz.givenNames} ${mrz.surname}`.trim();
+    const dobIso = birthDate.toISOString().slice(0, 10);
+    const personKey = this.duplicates.personKey(docName, dobIso);
     const screening = this.watchlist.screen(docName);
-    const topHit = screening.hits[0];
+    // Reviewer false-positive clearances suppress exactly the cleared
+    // (person, entry-content) hits: visible by name, never scored.
+    const entriesById = new Map(this.watchlist.snapshotEntries().map((e) => [e.id, e]));
+    const partitioned = this.clearances.partition(personKey, screening.hits, entriesById, now);
+    const topHit = partitioned.activeHits[0];
     this.audit.append(
       kycCase.id,
       "screening_completed",
-      { listVersion: screening.listVersion, hits: screening.hits.map((h) => h.entryId) },
+      {
+        listVersion: screening.listVersion,
+        hits: partitioned.activeHits.map((h) => h.entryId),
+        suppressedHits: partitioned.suppressedHits.map((s) => ({
+          entryId: s.hit.entryId,
+          clearanceId: s.clearanceId,
+        })),
+      },
       now,
     );
 
     this.cases.recordScreening(kycCase.id, {
       screenedName: docName,
-      hitEntryIds: screening.hits.map((h) => h.entryId),
+      hitEntryIds: partitioned.activeHits.map((h) => h.entryId),
       listVersion: screening.listVersion,
     });
 
@@ -1075,12 +1208,9 @@ export class KycEngine {
       );
     }
 
-    const dobIso = birthDate.toISOString().slice(0, 10);
-
     // Cross-case duplicate/velocity check. Only fingerprints enter the
     // index; the document number itself is never stored or audited.
     const documentFingerprint = this.duplicates.fingerprint(mrz.issuingState, mrz.documentNumber);
-    const personKey = this.duplicates.personKey(docName, dobIso);
     const duplicates = this.duplicates.check(
       {
         documentFingerprint,
@@ -1192,6 +1322,7 @@ export class KycEngine {
       documentValid: mrz.valid,
       eligibility,
       screening,
+      suppressedScreeningHits: partitioned.suppressedHits,
       aml,
       proofOfAddress,
       duplicates,
