@@ -1,4 +1,4 @@
-import { KycEngine, Watchlist, SAMPLE_WATCHLIST } from "./index.js";
+import { KycEngine, Watchlist, SAMPLE_WATCHLIST, verifyEvidenceBundle } from "./index.js";
 
 const watchlist = new Watchlist();
 watchlist.load(SAMPLE_WATCHLIST, "sample-v1");
@@ -221,3 +221,39 @@ console.log("second identity on same device:", secondOnDevice.case.id, secondOnD
   "other identities:", secondOnDevice.device?.distinctOtherIdentityCount,
   "report:", deviceEngine.devices.report(now),
   "audit chain valid:", deviceEngine.audit.verifyChain());
+
+// SAR evidence bundle: a high-risk-counterparty transaction opens an
+// alert, the MLRO confirms it suspicious, and the export assembles
+// case + alert + disposition + audit slice into one hash-sealed
+// package that verifies standalone. An unconfirmed case exports
+// marked preliminary instead of masquerading as confirmed.
+const sarEngine = new KycEngine(watchlist, "demo-webhook-secret");
+const sarHit = sarEngine.ingestTransaction({
+  id: "demo-tx-1",
+  customerId: "cust_9",
+  amountMinor: 100_000,
+  currency: "USD",
+  direction: "debit",
+  occurredAt: now,
+  counterpartyFlags: ["sanctions"],
+}).hits[0];
+sarEngine.disposeTxAlert(sarHit.alert.id, "CONFIRMED_SUSPICIOUS", "HIGH_RISK_COUNTERPARTY_CONFIRMED", "mlro-1", now);
+const bundle = sarEngine.exportEvidenceBundle(sarHit.alert.caseId, { exportedBy: "mlro-1", now });
+console.log("evidence bundle:", bundle.case.id, bundle.status,
+  "alerts", bundle.transactionMonitoring.alerts.length,
+  "audit entries", bundle.audit.entryCount,
+  "chain valid at export", bundle.audit.chainValidAtExport,
+  "seal", bundle.seal.digest.slice(0, 16) + "…",
+  "verifies", verifyEvidenceBundle(bundle).valid);
+const sarApplicant = sarEngine.verify(
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+  },
+  now,
+);
+const preliminary = sarEngine.exportEvidenceBundle(sarApplicant.case.id, { exportedBy: "mlro-1", now });
+console.log("preliminary bundle:", preliminary.case.id, preliminary.status,
+  "-", preliminary.preliminaryReasons[0]);

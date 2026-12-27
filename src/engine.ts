@@ -84,6 +84,7 @@ import {
   type DeviceAssessment,
   type SharedDeviceOptions,
 } from "./device.js";
+import { buildEvidenceBundle, type EvidenceBundle } from "./evidence.js";
 import {
   StaleVerificationError,
   riskBandRank,
@@ -387,6 +388,51 @@ export class KycEngine {
       clearedHitEntryIds: [...new Set([...c.clearedHitEntryIds, entryId])],
     });
     return record;
+  }
+
+  /**
+   * Export a hash-sealed suspicious-activity evidence bundle for one
+   * case: case state and risk reasons, screening hits with the list
+   * version, transaction-monitoring alerts and dispositions,
+   * maker-checker proposals, clearances, and the case's audit slice
+   * with its chain-verification result. A case with no
+   * confirmed-suspicious disposition exports marked `preliminary`.
+   * The export itself is audited (exporter, status, seal digest), so
+   * a later export's audit slice includes this one. Unknown case or
+   * an unnamed exporter fails closed. See evidence.ts for the
+   * redaction discipline and honest boundaries.
+   */
+  exportEvidenceBundle(
+    caseId: string,
+    opts: { exportedBy: string; now?: Date },
+  ): EvidenceBundle {
+    const kycCase = this.cases.get(caseId);
+    const now = opts.now ?? new Date();
+    const identity = this.duplicates
+      .snapshot()
+      .find((r) => r.caseId === caseId);
+    const bundle = buildEvidenceBundle({
+      kycCase,
+      watchlistEntries: this.watchlist.snapshotEntries(),
+      currentListVersion: this.watchlist.version,
+      alerts: this.txMonitor.alertsForCase(caseId),
+      proposals: this.fourEyes.proposalsFor(caseId),
+      clearances: this.clearances.clearancesFor(caseId),
+      identity: identity
+        ? { documentFingerprint: identity.documentFingerprint, personKey: identity.personKey }
+        : null,
+      auditEntries: this.audit.forCase(caseId),
+      auditChainValid: this.audit.verifyChain(),
+      exportedBy: opts.exportedBy,
+      exportedAt: now,
+    });
+    this.audit.append(
+      caseId,
+      "evidence_bundle_exported",
+      { exportedBy: bundle.exportedBy, status: bundle.status, sealDigest: bundle.seal.digest },
+      now,
+    );
+    return bundle;
   }
 
   /** False-positive clearance book: active / expired / expiring soon. */

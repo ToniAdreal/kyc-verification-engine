@@ -248,6 +248,11 @@ export class ScreeningClearanceRegistry {
       .map((c) => ({ ...c }));
   }
 
+  /** All clearances dispositioned on one case, oldest first (evidence export). */
+  clearancesFor(caseId: string): ScreeningClearance[] {
+    return this.clearances.filter((c) => c.caseId === caseId).map((c) => ({ ...c }));
+  }
+
   /** Operations report: active / expired / expiring-soon / by reviewer. */
   report(now = new Date(), expiringWithinDays = 30): ClearanceReport {
     const horizon = now.getTime() + expiringWithinDays * DAY_MS;

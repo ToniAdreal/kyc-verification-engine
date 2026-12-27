@@ -537,6 +537,11 @@ export class TransactionMonitor {
     return alert;
   }
 
+  /** Alerts linked to one review case, oldest first (evidence export). */
+  alertsForCase(caseId: string): TxAlert[] {
+    return [...this.alerts.values()].filter((a) => a.caseId === caseId);
+  }
+
   allAlerts(): TxAlert[] {
     return [...this.alerts.values()];
   }

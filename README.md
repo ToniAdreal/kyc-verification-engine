@@ -200,6 +200,28 @@ account is approved.
   and in the decision webhook; no fingerprint supplied means a null
   verdict and zero points. `engine.devices.report()` counts tracked /
   shared / resolved devices and lists the worst by distinct identities.
+- **SAR evidence bundle export** — `exportEvidenceBundle(caseId,
+  { exportedBy })` assembles one deterministic, hash-sealed JSON
+  package for compliance reporting: case state and risk reason
+  codes, screening hits with the list version they were screened
+  under (an entry that has since left the list is named
+  `onCurrentList: false`, not dropped), false-positive clearances,
+  transaction-monitoring alerts with evidence and dispositions,
+  maker-checker proposals with both identities, and the case's
+  slice of the audit chain with its chain-verification result. The
+  seal is SHA-256 over a canonical sorted-keys serialization, so
+  equal evidence exports byte-identically and
+  `verifyEvidenceBundle` can re-check a bundle standalone (seal,
+  per-entry audit hashes, and preliminary/status consistency with
+  the dispositions inside). A case with no confirmed-suspicious
+  disposition exports marked `preliminary` with the reasons named;
+  it never masquerades as confirmed. The export itself is audited
+  (`evidence_bundle_exported` with exporter, status, seal digest),
+  so a later export's audit slice includes the earlier one.
+  Sensitive-field discipline holds: document number as HMAC
+  fingerprint only, no date of birth, no street address, device
+  fingerprint as hash prefix only, with every exclusion named in
+  `redactions`.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -241,7 +263,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 195 behavior tests
+npm test        # 224 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -536,6 +558,15 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   verification or changed-entry delta), and KYB director/UBO name
   screening carries no person key, so clearances do not apply there.
   The 180-day default lifetime is sample policy.
+- The SAR evidence bundle is an **evidence-assembly layer, not a
+  regulatory filing channel**: no goAML/FinCEN schema and no
+  submission transport. Its SHA-256 seal proves the bundle was not
+  altered after export; it is not a signature and does not
+  authenticate the caller-supplied exporter identity. Screening hit
+  evidence reflects the entry as it stands on the current list
+  (the screened-under version is recorded alongside), and alert
+  evidence is the most recent firing's, as stored by transaction
+  monitoring.
 - Maker-checker identities are **caller-supplied reviewer strings**;
   there is no user directory, authentication, or role system behind
   them, so segregation of duties is only as strong as the identity
@@ -550,7 +581,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-210 behavior tests cover MRZ/ID check-digit verification and tamper
+224 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
