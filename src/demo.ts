@@ -257,3 +257,40 @@ const sarApplicant = sarEngine.verify(
 const preliminary = sarEngine.exportEvidenceBundle(sarApplicant.case.id, { exportedBy: "mlro-1", now });
 console.log("preliminary bundle:", preliminary.case.id, preliminary.status,
   "-", preliminary.preliminaryReasons[0]);
+
+// Perpetual KYC: a material-change event opens a scoped re-review on
+// the approved case immediately instead of waiting for the periodic
+// refresh date; a repeat merges, and clearing restores approval.
+const pkycEngine = new KycEngine(watchlist, "demo-webhook-secret");
+const pkycApplicant = pkycEngine.verify(
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+  },
+  now,
+);
+const trigger = pkycEngine.ingestPerpetualTrigger(
+  pkycApplicant.case.id,
+  { type: "jurisdiction-change", evidenceRef: "addr-change-demo-1", occurredAt: now, eventId: "demo-evt-1" },
+  now,
+);
+const mergedTrigger = pkycEngine.ingestPerpetualTrigger(
+  pkycApplicant.case.id,
+  { type: "jurisdiction-change", evidenceRef: "addr-change-demo-2", occurredAt: now, eventId: "demo-evt-2" },
+  now,
+);
+console.log("perpetual trigger:", trigger.review.id, trigger.review.triggerType,
+  "scope", trigger.review.scope, "case", trigger.caseState,
+  "sla due", trigger.review.slaDueAt, "webhook", trigger.webhook?.payload.event,
+  "merged repeat eventCount", mergedTrigger.review.eventCount);
+const disposition = pkycEngine.resolvePerpetualReview(
+  trigger.review.id,
+  { outcome: "cleared", reviewer: "reviewer-7", reason: "new address verified" },
+  now,
+);
+console.log("perpetual disposition:", disposition.review.resolution,
+  "case", disposition.caseState,
+  "report open", pkycEngine.perpetualReport(now).openCount,
+  "audit chain valid:", pkycEngine.audit.verifyChain());

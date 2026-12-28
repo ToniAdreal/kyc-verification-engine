@@ -12,7 +12,8 @@ source-of-funds consistency checks, proof-of-address verification
 (recency, holder-name and jurisdiction consistency), maker-checker
 (four-eyes) dual control over manual decisions, shared-device
 fingerprint linkage across identities, screening false-positive
-clearance with scoped expiring suppression, a tamper-evident audit
+clearance with scoped expiring suppression, event-driven perpetual-KYC
+review triggers, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -222,6 +223,32 @@ account is approved.
   fingerprint only, no date of birth, no street address, device
   fingerprint as hash prefix only, with every exclusion named in
   `redactions`.
+- **Perpetual KYC review triggers** — material-change events
+  (`ingestPerpetualTrigger`: document expiring, adverse-media hit,
+  jurisdiction change, monitoring alert, device change) open a scoped
+  re-review on an approved case immediately instead of waiting for the
+  periodic refresh date, which stays on the case untouched. A policy
+  table maps each trigger type to scope (targeted single-issue check
+  vs full re-verification), severity, and a disposition SLA in hours
+  (defaults: adverse-media/monitoring full-scope at 24h, device-change
+  targeted at 168h; injectable via `perpetualPolicy`, unknown types
+  and malformed policies fail closed). Targeted triggers move the
+  case to `REVIEW_REQUIRED`, full-scope triggers to `REFRESH_DUE` for
+  the `refreshCase` path. Repeat same-type events merge into the open
+  review (counted, evidence appended, original SLA never extended)
+  and a redelivered `eventId` is a named duplicate that reopens
+  nothing. Disposition (`resolvePerpetualReview`) cleared restores
+  approval with the original periodic window — unless that window
+  already ran out, which routes to `REFRESH_DUE` instead — and
+  clearing a full-scope review never waives the re-verification it
+  demanded; escalation routes to manual review. A completed refresh
+  supersedes open full-scope reviews while targeted ones survive
+  renewal and reopen the case. `verificationStatus` names the open
+  review count and `nextReviewDueAt` (the earlier of periodic due
+  and perpetual SLA), opening/disposition emit signed
+  `kyc.perpetual_review_opened` / `_resolved` webhooks, everything
+  lands in the audit chain, and `perpetualReport` counts open and
+  SLA-overdue reviews by type and scope.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -263,7 +290,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 224 behavior tests
+npm test        # 241 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -567,6 +594,12 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   (the screened-under version is recorded alongside), and alert
   evidence is the most recent firing's, as stored by transaction
   monitoring.
+- Perpetual-KYC triggers are **caller-injected events**: there is no
+  external subscription behind them (no media feed, registry, or
+  device-intelligence stream), the registry is in-memory, and the
+  default scope/severity/SLA table is sample policy. A trigger
+  asserts only that the caller observed a material change and
+  pointed at its evidence reference.
 - Maker-checker identities are **caller-supplied reviewer strings**;
   there is no user directory, authentication, or role system behind
   them, so segregation of duties is only as strong as the identity
@@ -581,7 +614,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-224 behavior tests cover MRZ/ID check-digit verification and tamper
+241 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -646,7 +679,14 @@ still scoring, entry-content change voiding the clearance, expiry
 instant already void with one-time audit, clearance report counts,
 fail-closed clearing of hits the case does not carry, changed-entry
 re-screen reopening vs unchanged-entry non-reopening, stale-record
-full re-screen suppression), and full
+full re-screen suppression), perpetual-KYC event-driven review
+triggers (targeted vs full scope routing, same-type merge without
+SLA extension, event-id duplicate refusal including after
+restoration, disposition restore vs periodic-expired and
+full-scope-non-waiver paths, escalation, refresh superseding
+full-scope but not targeted reviews, SLA-overdue boundary and
+report counts, next-review-due taking the earlier deadline,
+fail-closed unknown types/events/unapproved cases), and full
 engine flows (approve / review / reject).
 
 MIT

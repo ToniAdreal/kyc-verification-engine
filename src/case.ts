@@ -40,7 +40,7 @@ const TRANSITIONS: Record<CaseState, CaseState[]> = {
   // auto-restores: REVIEW_REQUIRED -> APPROVED requires an explicit
   // reviewer confirmation (see KycEngine).
   APPROVED: ["REVIEW_REQUIRED", "REFRESH_DUE"],
-  REVIEW_REQUIRED: ["APPROVED", "REJECTED", "MANUAL_REVIEW"],
+  REVIEW_REQUIRED: ["APPROVED", "REJECTED", "MANUAL_REVIEW", "REFRESH_DUE"],
   // Refresh re-runs the full flow on the same case
   // (REFRESH_DUE -> DOCUMENT_CHECK -> SCREENING -> decision); there is
   // deliberately no direct REFRESH_DUE -> APPROVED edge, so a stale

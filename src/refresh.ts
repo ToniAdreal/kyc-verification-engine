@@ -100,6 +100,16 @@ export interface VerificationStatus {
   refreshDueAt: string | null;
   /** Milliseconds past refreshDueAt at query time; 0 when not past due. */
   overdueMs: number;
+  /** Open perpetual-KYC (event-driven) reviews on this case. */
+  openPerpetualReviewCount: number;
+  /** Earliest disposition deadline among open perpetual reviews. */
+  earliestPerpetualSlaDueAt: string | null;
+  /**
+   * The next instant by which this case needs attention: the earlier
+   * of the periodic refresh-due instant and the earliest open
+   * perpetual-review SLA deadline; null when neither exists.
+   */
+  nextReviewDueAt: string | null;
 }
 
 /** Thrown by the asserting gate when a verification is past its validity. */

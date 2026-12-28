@@ -86,6 +86,14 @@ import {
 } from "./device.js";
 import { buildEvidenceBundle, type EvidenceBundle } from "./evidence.js";
 import {
+  PerpetualReviewRegistry,
+  PerpetualTriggerError,
+  type PerpetualPolicyInput,
+  type PerpetualReport,
+  type PerpetualReview,
+  type PerpetualTriggerEvent,
+} from "./perpetual.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -219,6 +227,27 @@ export interface RefreshTickReport {
   report: RefreshReport;
 }
 
+export interface PerpetualTriggerOutcome {
+  review: PerpetualReview;
+  /** True when the event folded into an already-open same-type review. */
+  merged: boolean;
+  /** True when this exact eventId was already delivered for the case. */
+  duplicate: boolean;
+  caseState: CaseState;
+  /** Signed kyc.perpetual_review_opened webhook; null on merge/duplicate. */
+  webhook: SignedWebhook | null;
+}
+
+export interface PerpetualDispositionOutcome {
+  review: PerpetualReview;
+  caseState: CaseState;
+  /** Open perpetual reviews remaining on the case after this disposition. */
+  remainingOpenCount: number;
+  /** True when the case still awaits full re-verification (REFRESH_DUE). */
+  refreshStillRequired: boolean;
+  webhook: SignedWebhook;
+}
+
 export interface WatchlistRescreenReport {
   fromVersion: string;
   toVersion: string;
@@ -266,6 +295,12 @@ export class KycEngine {
    * person + entry content, expiring; see clearance.ts).
    */
   readonly clearances: ScreeningClearanceRegistry;
+  /**
+   * Perpetual-KYC registry: event-driven material-change triggers
+   * opening scoped re-reviews between periodic refreshes
+   * (see perpetual.ts).
+   */
+  readonly perpetualReviews: PerpetualReviewRegistry;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -296,6 +331,8 @@ export class KycEngine {
       device?: SharedDeviceOptions;
       /** False-positive clearance default lifetime in days (default 180). */
       clearance?: { defaultTtlDays?: number };
+      /** Perpetual-KYC trigger scope/severity/SLA policy; partial merges. */
+      perpetualPolicy?: PerpetualPolicyInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -309,6 +346,10 @@ export class KycEngine {
     this.devices = new SharedDeviceIndex(opts.device);
     this.clearances = new ScreeningClearanceRegistry({
       defaultTtlDays: opts.clearance?.defaultTtlDays,
+      audit: this.audit,
+    });
+    this.perpetualReviews = new PerpetualReviewRegistry({
+      policy: opts.perpetualPolicy,
       audit: this.audit,
     });
   }
@@ -534,6 +575,17 @@ export class KycEngine {
     else if (c.state === "REFRESH_DUE") status = "STALE";
     else if (c.state === "REVIEW_REQUIRED") status = "REVIEW_REQUIRED";
     else status = "NOT_VERIFIED";
+    const openReviews = this.perpetualReviews.openForCase(caseId);
+    const earliestSla =
+      openReviews.length === 0
+        ? null
+        : openReviews.map((r) => r.slaDueAt).sort()[0];
+    const nextReviewDueAt =
+      c.refreshDueAt !== null && earliestSla !== null
+        ? c.refreshDueAt.toISOString() < earliestSla
+          ? c.refreshDueAt.toISOString()
+          : earliestSla
+        : (c.refreshDueAt?.toISOString() ?? earliestSla);
     return {
       caseId,
       status,
@@ -542,6 +594,9 @@ export class KycEngine {
       verifiedAt: c.verifiedAt?.toISOString() ?? null,
       refreshDueAt: c.refreshDueAt?.toISOString() ?? null,
       overdueMs,
+      openPerpetualReviewCount: openReviews.length,
+      earliestPerpetualSlaDueAt: earliestSla,
+      nextReviewDueAt,
     };
   }
 
@@ -588,6 +643,137 @@ export class KycEngine {
   }
 
   /**
+   * Perpetual KYC: register a material-change trigger event against
+   * a case. On an APPROVED case a targeted trigger opens a scoped
+   * re-review (REVIEW_REQUIRED) and a full-scope trigger demands
+   * re-verification (REFRESH_DUE, the refreshCase path) immediately,
+   * without waiting for the periodic refresh date, which stays on
+   * the case untouched. A case already under review keeps its state
+   * (a full-scope trigger escalates REVIEW_REQUIRED to REFRESH_DUE).
+   * Repeat same-type events merge into the open review and a
+   * redelivered eventId is a named duplicate; neither moves the
+   * case nor re-fires the webhook. Cases that were never approved
+   * (or alert cases) fail closed: there is no verification to
+   * re-review.
+   */
+  ingestPerpetualTrigger(
+    caseId: string,
+    event: PerpetualTriggerEvent,
+    now = new Date(),
+  ): PerpetualTriggerOutcome {
+    const c = this.cases.get(caseId);
+    // A redelivery is answered from the registry even if the case
+    // has since moved on; it must never reopen anything.
+    const isRedelivery =
+      event?.eventId !== undefined &&
+      this.perpetualReviews.findByEventId(caseId, event.eventId) !== null;
+    if (!isRedelivery) {
+      const reviewable: CaseState[] = ["APPROVED", "REVIEW_REQUIRED", "REFRESH_DUE", "MANUAL_REVIEW"];
+      if (c.kind === "alert" || !reviewable.includes(c.state)) {
+        throw new PerpetualTriggerError(
+          "CASE_NOT_REVIEWABLE",
+          `case ${caseId} is ${c.state} (${c.kind}); perpetual-KYC triggers apply only to approved cases under or awaiting review`,
+        );
+      }
+    }
+    const { review, merged, duplicate } = this.perpetualReviews.ingest(caseId, event, now);
+    if (merged || duplicate) {
+      return { review, merged, duplicate, caseState: c.state, webhook: null };
+    }
+    if (c.state === "APPROVED") {
+      const to = review.scope === "full" ? "REFRESH_DUE" : "REVIEW_REQUIRED";
+      this.cases.transition(caseId, to, {
+        reason: `perpetual KYC: ${review.triggerType} trigger (${review.scope} review ${review.id}, SLA due ${review.slaDueAt})`,
+        now,
+      });
+      this.duplicates.updateState(caseId, to);
+    } else if (c.state === "REVIEW_REQUIRED" && review.scope === "full") {
+      this.cases.transition(caseId, "REFRESH_DUE", {
+        reason: `perpetual KYC: full-scope ${review.triggerType} trigger (${review.id}) escalates scoped review to re-verification`,
+        now,
+      });
+      this.duplicates.updateState(caseId, "REFRESH_DUE");
+    }
+    const webhook = this.emitDecision(
+      caseId,
+      "kyc.perpetual_review_opened",
+      c.verifiedRiskBand ?? c.risk?.band ?? "low",
+      [`PERPETUAL_TRIGGER_${review.triggerType.toUpperCase().replaceAll("-", "_")}`],
+      now,
+      { perpetualReview: review },
+    );
+    return { review, merged, duplicate, caseState: c.state, webhook };
+  }
+
+  /**
+   * Disposition an open perpetual-KYC review. Cleared with no other
+   * open review restores an APPROVED verification (original
+   * periodic window preserved) — unless that window already ran
+   * out, in which case the case goes REFRESH_DUE instead of being
+   * waved back to valid. Clearing a full-scope review never waives
+   * the re-verification it demanded: a REFRESH_DUE case stays due
+   * until refreshCase renews it. Escalated routes to MANUAL_REVIEW.
+   */
+  resolvePerpetualReview(
+    reviewId: string,
+    input: { outcome: "cleared" | "escalated"; reviewer: string; reason: string },
+    now = new Date(),
+  ): PerpetualDispositionOutcome {
+    const before = this.perpetualReviews.get(reviewId);
+    const c = this.cases.get(before.caseId);
+    const review = this.perpetualReviews.resolve(reviewId, input, now);
+    const remaining = this.perpetualReviews.openForCase(c.id);
+    if (input.outcome === "escalated") {
+      if (c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE") {
+        this.cases.transition(c.id, "MANUAL_REVIEW", {
+          reason: `perpetual KYC: ${review.triggerType} review ${review.id} escalated by ${input.reviewer}`,
+          now,
+        });
+        this.duplicates.updateState(c.id, "MANUAL_REVIEW");
+      } else if (c.state === "APPROVED") {
+        this.cases.transition(c.id, "REVIEW_REQUIRED", {
+          reason: `perpetual KYC: ${review.triggerType} review ${review.id} escalated by ${input.reviewer}`,
+          now,
+        });
+        this.duplicates.updateState(c.id, "REVIEW_REQUIRED");
+      }
+    } else if (remaining.length === 0 && c.state === "REVIEW_REQUIRED") {
+      const periodicDue = c.refreshDueAt !== null && now.getTime() >= c.refreshDueAt.getTime();
+      const to = periodicDue ? "REFRESH_DUE" : "APPROVED";
+      this.cases.transition(c.id, to, {
+        reason: periodicDue
+          ? `perpetual KYC: review ${review.id} cleared by ${input.reviewer}, but periodic validity already ran out`
+          : `perpetual KYC: review ${review.id} cleared by ${input.reviewer}; verification restored`,
+        now,
+      });
+      this.duplicates.updateState(c.id, to);
+    }
+    const webhook = this.emitDecision(
+      c.id,
+      "kyc.perpetual_review_resolved",
+      c.verifiedRiskBand ?? c.risk?.band ?? "low",
+      [
+        `PERPETUAL_TRIGGER_${review.triggerType.toUpperCase().replaceAll("-", "_")}`,
+        `PERPETUAL_REVIEW_${input.outcome.toUpperCase()}`,
+      ],
+      now,
+      { perpetualReview: review },
+    );
+    return {
+      review,
+      caseState: c.state,
+      remainingOpenCount: remaining.length,
+      refreshStillRequired: c.state === "REFRESH_DUE",
+      webhook,
+    };
+  }
+
+  /** Perpetual-KYC book: open/overdue reviews by type and scope. */
+  perpetualReport(now = new Date()): PerpetualReport {
+    return this.perpetualReviews.report(now);
+  }
+
+  /**
    * Decision routing shared by onboarding and refresh. Onboarding:
    * low approves, medium reviews, high rejects. Refresh never
    * auto-rejects an existing customer and never auto-renews above
@@ -631,6 +817,20 @@ export class KycEngine {
       const key = `${previousBand}->${risk.band}`;
       this.riskMigrations.set(key, (this.riskMigrations.get(key) ?? 0) + 1);
     }
+    if (renewed) {
+      // The re-verification a full-scope perpetual trigger demanded
+      // has happened; close those reviews as superseded. A targeted
+      // review still open afterwards reopens the case for its
+      // single-issue disposition instead of riding the renewal.
+      this.perpetualReviews.closeSupersededByRefresh(caseId, now);
+      if (this.perpetualReviews.openForCase(caseId).length > 0 && c.state === "APPROVED") {
+        this.cases.transition(caseId, "REVIEW_REQUIRED", {
+          reason: "perpetual-KYC targeted review still open after refresh renewal",
+          now,
+        });
+        this.duplicates.updateState(caseId, "REVIEW_REQUIRED");
+      }
+    }
     this.audit.append(
       caseId,
       "refresh_completed",
@@ -666,7 +866,11 @@ export class KycEngine {
     riskBand: string,
     reasonCodes: string[],
     now: Date,
-    opts: { listVersion?: string; refreshDueAt?: string } = {},
+    opts: {
+      listVersion?: string;
+      refreshDueAt?: string;
+      perpetualReview?: PerpetualReview;
+    } = {},
   ): SignedWebhook {
     const version = (this.decisionVersions.get(caseId) ?? 0) + 1;
     this.decisionVersions.set(caseId, version);
@@ -679,6 +883,14 @@ export class KycEngine {
       reasonCodes,
       ...(opts.listVersion ? { listVersion: opts.listVersion } : {}),
       ...(opts.refreshDueAt ? { refreshDueAt: opts.refreshDueAt } : {}),
+      ...(opts.perpetualReview
+        ? {
+            perpetualReviewId: opts.perpetualReview.id,
+            perpetualTriggerType: opts.perpetualReview.triggerType,
+            perpetualScope: opts.perpetualReview.scope,
+            perpetualSlaDueAt: opts.perpetualReview.slaDueAt,
+          }
+        : {}),
     });
     this.audit.append(caseId, "webhook_signed", { event, idempotencyKey: webhook.payload.idempotencyKey }, now);
     return webhook;
@@ -876,6 +1088,12 @@ export class KycEngine {
     }
     if (c.clearedHitEntryIds.length === 0) {
       throw new Error(`case ${caseId} has no cleared hits on record; restore refused`);
+    }
+    const openPerpetual = this.perpetualReviews.openForCase(caseId);
+    if (openPerpetual.length > 0) {
+      throw new Error(
+        `case ${caseId} has open perpetual-KYC reviews (${openPerpetual.map((r) => r.id).join(", ")}); restore refused until they are dispositioned`,
+      );
     }
     const cleared = [...c.clearedHitEntryIds];
     this.cases.transition(caseId, "APPROVED", {

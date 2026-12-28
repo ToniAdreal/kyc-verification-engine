@@ -10,7 +10,9 @@ export type DecisionEvent =
   | "kyc.approved"
   | "kyc.rejected"
   | "kyc.review_required"
-  | "kyc.refresh_due";
+  | "kyc.refresh_due"
+  | "kyc.perpetual_review_opened"
+  | "kyc.perpetual_review_resolved";
 
 export interface DecisionWebhook {
   event: DecisionEvent;
@@ -23,6 +25,11 @@ export interface DecisionWebhook {
   listVersion?: string;
   /** Validity expiry behind a kyc.refresh_due event, when applicable. */
   refreshDueAt?: string;
+  /** Perpetual-KYC review behind a kyc.perpetual_review_* event. */
+  perpetualReviewId?: string;
+  perpetualTriggerType?: string;
+  perpetualScope?: string;
+  perpetualSlaDueAt?: string;
   idempotencyKey: string;
 }
 
@@ -38,6 +45,7 @@ export function idempotencyKeyFor(
   decisionVersion: number,
   listVersion?: string,
   refreshDueAt?: string,
+  perpetualReviewId?: string,
 ): string {
   // Monitoring decisions fold the watchlist version into the key, so the
   // same case reopened by two different list versions never dedupes
@@ -47,6 +55,9 @@ export function idempotencyKeyFor(
   let material = `${caseId}:${decisionVersion}`;
   if (listVersion) material += `:${listVersion}`;
   if (refreshDueAt) material += `:refresh:${refreshDueAt}`;
+  // Perpetual-review events fold in the review id, so two reviews on
+  // one case never dedupe against each other at the same version.
+  if (perpetualReviewId) material += `:perpetual:${perpetualReviewId}`;
   return createHash("sha256").update(material).digest("hex").slice(0, 32);
 }
 
@@ -56,7 +67,7 @@ export function signDecisionWebhook(
 ): SignedWebhook {
   const payload: DecisionWebhook = {
     ...input,
-    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion, input.listVersion, input.refreshDueAt),
+    idempotencyKey: idempotencyKeyFor(input.caseId, input.decisionVersion, input.listVersion, input.refreshDueAt, input.perpetualReviewId),
   };
   const body = JSON.stringify(payload);
   const signature = createHmac("sha256", secret).update(body).digest("hex");
