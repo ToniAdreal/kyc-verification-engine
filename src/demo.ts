@@ -294,3 +294,41 @@ console.log("perpetual disposition:", disposition.review.resolution,
   "case", disposition.caseState,
   "report open", pkycEngine.perpetualReport(now).openCount,
   "audit chain valid:", pkycEngine.audit.verifyChain());
+
+// Country/jurisdiction risk: an injected, versioned table tiers the
+// residence, nationality, and document-issuing countries. A high-risk
+// residence routes to manual review with a named reason; a prohibited
+// residence hard-rejects instead of queueing for a reviewer.
+const countryEngine = new KycEngine(watchlist, "demo-webhook-secret", {
+  countryRisk: {
+    version: "sample-2026-12",
+    tiers: { UTO: "standard", GBR: "standard", ESP: "high", XXX: "prohibited" },
+  },
+});
+const highResidence = countryEngine.verify(
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+    residenceCountry: "ESP",
+  },
+  now,
+);
+console.log("country risk:", highResidence.case.id, highResidence.case.state,
+  "table", highResidence.countryRisk?.tableVersion,
+  "signals", highResidence.countryRisk?.signals.map((s) => `${s.code}:${s.points}`),
+  "risk", highResidence.risk.band, highResidence.risk.score);
+const prohibitedResidence = countryEngine.verify(
+  {
+    declaredName: "Jonas Lindqvist",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOLINDQVIST<<JONAS<<<<<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "X1234567<7UTO7408122F1204159ZE184226B<<<<<18",
+    residenceCountry: "XXX",
+  },
+  now,
+);
+console.log("prohibited jurisdiction:", prohibitedResidence.case.id,
+  prohibitedResidence.case.state, "-", prohibitedResidence.case.decisionReason,
+  "audit chain valid:", countryEngine.audit.verifyChain());

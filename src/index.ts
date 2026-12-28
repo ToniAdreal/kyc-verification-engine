@@ -19,4 +19,5 @@ export * from "./device.js";
 export * from "./clearance.js";
 export * from "./evidence.js";
 export * from "./perpetual.js";
+export * from "./country-risk.js";
 export * from "./engine.js";

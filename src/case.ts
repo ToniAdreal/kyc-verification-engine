@@ -15,6 +15,7 @@ import type { RiskAssessment, RiskBand } from "./risk.js";
 import type { AmlAssessment } from "./aml.js";
 import type { DeviceAssessment } from "./device.js";
 import type { ProofOfAddressAssessment } from "./proof-of-address.js";
+import type { CountryRiskAssessment } from "./country-risk.js";
 
 export type CaseState =
   | "PENDING"
@@ -110,6 +111,12 @@ export interface KycCase {
    * applicant supplied no device fingerprint.
    */
   device: DeviceAssessment | null;
+  /**
+   * Country/jurisdiction risk verdict from the last verification
+   * (table version included); null when the engine has no country-risk
+   * table configured.
+   */
+  countryRisk: CountryRiskAssessment | null;
 }
 
 export class CaseStore {
@@ -149,6 +156,7 @@ export class CaseStore {
       aml: null,
       proofOfAddress: null,
       device: null,
+      countryRisk: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -234,6 +242,11 @@ export class CaseStore {
   /** Record the shared-device verdict on the case. */
   recordDevice(id: string, device: DeviceAssessment): void {
     this.get(id).device = device;
+  }
+
+  /** Record the country-risk verdict on the case. */
+  recordCountryRisk(id: string, countryRisk: CountryRiskAssessment): void {
+    this.get(id).countryRisk = countryRisk;
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {

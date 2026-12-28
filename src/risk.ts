@@ -38,7 +38,11 @@ export type ReasonCode =
   | "SHARED_DEVICE"
   | "SHARED_DEVICE_REJECTED_IDENTITY"
   | "DEVICE_VELOCITY_HIGH"
-  | "DEVICE_FINGERPRINT_UNVERIFIABLE";
+  | "DEVICE_FINGERPRINT_UNVERIFIABLE"
+  | "COUNTRY_RISK_ELEVATED"
+  | "COUNTRY_RISK_HIGH"
+  | "COUNTRY_RISK_UNKNOWN"
+  | "PROHIBITED_JURISDICTION";
 
 export interface RiskSignals {
   documentValid: boolean;
@@ -86,6 +90,15 @@ export interface RiskSignals {
       | "SHARED_DEVICE_REJECTED_IDENTITY"
       | "DEVICE_VELOCITY_HIGH"
       | "DEVICE_FINGERPRINT_UNVERIFIABLE";
+    points: number;
+  }[];
+  /** Country/jurisdiction risk signals from country-risk.ts, pre-weighted. */
+  countryRiskSignals?: {
+    code:
+      | "COUNTRY_RISK_ELEVATED"
+      | "COUNTRY_RISK_HIGH"
+      | "COUNTRY_RISK_UNKNOWN"
+      | "PROHIBITED_JURISDICTION";
     points: number;
   }[];
 }
@@ -145,6 +158,7 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
   for (const s of signals.sourceOfFundsSignals ?? []) add(s.code, s.points);
   for (const s of signals.proofOfAddressSignals ?? []) add(s.code, s.points);
   for (const s of signals.deviceSignals ?? []) add(s.code, s.points);
+  for (const s of signals.countryRiskSignals ?? []) add(s.code, s.points);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
   const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";

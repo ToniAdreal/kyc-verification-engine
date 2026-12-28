@@ -94,6 +94,13 @@ import {
   type PerpetualTriggerEvent,
 } from "./perpetual.js";
 import {
+  assessCountryRisk,
+  resolveCountryRiskTable,
+  type CountryRiskAssessment,
+  type CountryRiskTable,
+  type CountryRiskTableInput,
+} from "./country-risk.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -134,6 +141,13 @@ export interface ApplicantInput {
    * fails closed as DEVICE_FINGERPRINT_UNVERIFIABLE.
    */
   deviceFingerprint?: string;
+  /**
+   * Declared residence country for country-risk scoring (see
+   * country-risk.ts). Falls back to `jurisdiction` when omitted.
+   * Nationality and document-issuing country come from the MRZ.
+   * Only scored when the engine has a country-risk table configured.
+   */
+  residenceCountry?: string;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -166,6 +180,11 @@ export interface VerificationOutcome {
   duplicates: DuplicateReport;
   /** Shared-device verdict; null when no fingerprint was supplied. */
   device: DeviceAssessment | null;
+  /**
+   * Country/jurisdiction risk verdict; null when the engine has no
+   * country-risk table configured (no table, no signal).
+   */
+  countryRisk: CountryRiskAssessment | null;
   risk: RiskAssessment;
   webhook: SignedWebhook;
   /** Present only when this outcome came from refreshCase(). */
@@ -301,6 +320,11 @@ export class KycEngine {
    * (see perpetual.ts).
    */
   readonly perpetualReviews: PerpetualReviewRegistry;
+  /**
+   * Resolved country/jurisdiction risk table; null when unconfigured,
+   * in which case geography contributes no signal (backward compat).
+   */
+  readonly countryRiskTable: CountryRiskTable | null;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -333,6 +357,11 @@ export class KycEngine {
       clearance?: { defaultTtlDays?: number };
       /** Perpetual-KYC trigger scope/severity/SLA policy; partial merges. */
       perpetualPolicy?: PerpetualPolicyInput;
+      /**
+       * Caller-supplied country/jurisdiction risk table (version +
+       * country tiers). Omit for no country-risk scoring.
+       */
+      countryRisk?: CountryRiskTableInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -352,6 +381,9 @@ export class KycEngine {
       policy: opts.perpetualPolicy,
       audit: this.audit,
     });
+    this.countryRiskTable = opts.countryRisk
+      ? resolveCountryRiskTable(opts.countryRisk)
+      : null;
   }
 
   /**
@@ -784,8 +816,15 @@ export class KycEngine {
     caseId: string,
     risk: RiskAssessment,
     now: Date,
-    opts: { refresh: boolean; label: string },
+    opts: { refresh: boolean; label: string; hardRejectReason?: string },
   ): DecisionEvent {
+    // A prohibited jurisdiction is a hard gate, not a risk band: it
+    // rejects outright on onboarding and at refresh alike, never
+    // routing to manual review as if a reviewer could approve it.
+    if (opts.hardRejectReason) {
+      this.cases.transition(caseId, "REJECTED", { reason: opts.hardRejectReason, now });
+      return "kyc.rejected";
+    }
     if (risk.band === "low") {
       this.cases.transition(caseId, "APPROVED", { reason: `auto: low ${opts.label}risk`, now });
       return "kyc.approved";
@@ -1544,6 +1583,46 @@ export class KycEngine {
         now,
       );
     }
+    // Country/jurisdiction risk: residence (declared, jurisdiction
+    // fallback), nationality and issuing state from the MRZ, scored
+    // against the injected table. No table configured = null verdict
+    // and zero points, so existing deployments are unchanged.
+    const countryRisk = this.countryRiskTable
+      ? assessCountryRisk(
+          {
+            residenceCountry: input.residenceCountry ?? input.jurisdiction,
+            nationalityCountry: mrz.nationality,
+            issuingCountry: mrz.issuingState,
+          },
+          this.countryRiskTable,
+        )
+      : null;
+    if (countryRisk) {
+      this.cases.recordCountryRisk(kycCase.id, countryRisk);
+      this.audit.append(
+        kycCase.id,
+        "country_risk_checked",
+        {
+          tableVersion: countryRisk.tableVersion,
+          evaluations: countryRisk.evaluations.map((e) => ({
+            country: e.country,
+            roles: e.roles,
+            tier: e.tier,
+            chargedRole: e.chargedRole,
+            rawPoints: e.rawPoints,
+            points: e.points,
+          })),
+          signals: countryRisk.signals.map((s) => s.code),
+          rawPoints: countryRisk.rawPoints,
+          points: countryRisk.points,
+          capped: countryRisk.capped,
+          hardReject: countryRisk.hardReject,
+          prohibitedCountries: countryRisk.prohibitedCountries,
+          unknownCountries: countryRisk.unknownCountries,
+        },
+        now,
+      );
+    }
     const hasSignal = (code: string) => duplicates.signals.some((s) => s.code === code);
 
     const risk = assessRisk({
@@ -1566,12 +1645,18 @@ export class KycEngine {
       sourceOfFundsSignals: aml.sourceOfFunds?.signals,
       proofOfAddressSignals: proofOfAddress?.signals,
       deviceSignals: device?.signals,
+      countryRiskSignals: countryRisk?.signals,
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
     const event = this.decide(kycCase.id, risk, now, {
       refresh: previousBand !== null,
       label: "",
+      ...(countryRisk?.hardReject
+        ? {
+            hardRejectReason: `auto: prohibited jurisdiction ${countryRisk.prohibitedCountries.join(", ")} (country-risk table ${countryRisk.tableVersion})`,
+          }
+        : {}),
     });
 
     this.duplicates.updateState(kycCase.id, this.cases.get(kycCase.id).state);
@@ -1591,6 +1676,7 @@ export class KycEngine {
       proofOfAddress,
       duplicates,
       device,
+      countryRisk,
       risk,
       webhook,
       ...(refresh ? { refresh } : {}),

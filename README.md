@@ -13,7 +13,8 @@ source-of-funds consistency checks, proof-of-address verification
 (four-eyes) dual control over manual decisions, shared-device
 fingerprint linkage across identities, screening false-positive
 clearance with scoped expiring suppression, event-driven perpetual-KYC
-review triggers, a tamper-evident audit
+review triggers, country/jurisdiction risk scoring against an injected
+versioned table, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -249,6 +250,29 @@ account is approved.
   `kyc.perpetual_review_opened` / `_resolved` webhooks, everything
   lands in the audit chain, and `perpetualReport` counts open and
   SLA-overdue reviews by type and scope.
+- **Country / jurisdiction risk scoring** — residence (declared,
+  falling back to `jurisdiction`), nationality, and document-issuing
+  country (both from the MRZ) are tiered against a caller-supplied,
+  versioned table (`countryRisk: { version, tiers }`, tiers
+  standard / elevated / high / prohibited). Role weights are pinned
+  (elevated 20/15/10, high 40/30/20 for residence/nationality/issuing),
+  the same country in several roles is charged once at its highest
+  role weight, and total geography points cap at 60. A country absent
+  from the table fails closed as `COUNTRY_RISK_UNKNOWN` (30 points,
+  manual review on its own), never silently standard; a prohibited
+  country is a hard gate (`PROHIBITED_JURISDICTION`) that rejects
+  outright on onboarding and at re-KYC refresh instead of queueing
+  for a reviewer who cannot approve it. The verdict — evaluations,
+  signals, points, and the table version that produced it — lands on
+  the outcome and case (`outcome.countryRisk` / `case.countryRisk`),
+  in the audit chain (`country_risk_checked`), and via reason codes
+  in risk scoring and the decision webhook, so any past decision
+  recomputes against its exact table. No table configured means a
+  null verdict and zero points. Worked example: with the sample table
+  `sample-2026-12` (UTO/GBR standard, ESP high, XXX prohibited), Anna
+  Eriksson resident in ESP scores `COUNTRY_RISK_HIGH` 40 and routes
+  to manual review; resident in XXX she is rejected with the table
+  version named in the decision reason.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -290,7 +314,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 241 behavior tests
+npm test        # 260 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -600,6 +624,13 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   default scope/severity/SLA table is sample policy. A trigger
   asserts only that the caller observed a material change and
   pointed at its evidence reference.
+- The country-risk table is **caller-injected sample policy**: no
+  FATF list, sanctions list, or country data ships with the engine,
+  and the demo/test tier assignments are fictional. Which countries
+  sit in which tier is the operator's compliance decision, versioned
+  by the operator; codes compare as normalized strings, so the table
+  must use the same code system the signals arrive in (MRZ
+  nationality/issuing state are alpha-3).
 - Maker-checker identities are **caller-supplied reviewer strings**;
   there is no user directory, authentication, or role system behind
   them, so segregation of duties is only as strong as the identity
@@ -614,7 +645,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-241 behavior tests cover MRZ/ID check-digit verification and tamper
+260 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -686,7 +717,12 @@ restoration, disposition restore vs periodic-expired and
 full-scope-non-waiver paths, escalation, refresh superseding
 full-scope but not targeted reviews, SLA-overdue boundary and
 report counts, next-review-due taking the earlier deadline,
-fail-closed unknown types/events/unapproved cases), and full
-engine flows (approve / review / reject).
+fail-closed unknown types/events/unapproved cases), country/
+jurisdiction risk scoring (pinned per-role tier weights, same-country
+single-charge dedupe, cap allocation with prohibited charged first,
+unknown and malformed countries failing closed to manual review,
+prohibited hard rejection on onboarding and at refresh, table version
+in outcome / case / audit / webhook, null verdict with no table
+configured), and full engine flows (approve / review / reject).
 
 MIT
