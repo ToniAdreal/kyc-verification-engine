@@ -394,3 +394,34 @@ console.log("erasure after window:", erased.status,
   "tombstone", erased.status === "ERASED" ? erased.tombstone.contentHash.slice(0, 16) + "…" : "",
   "pii now", retentionEngine.retention.getRecord("rec-id-1").pii,
   "audit chain valid:", retentionEngine.audit.verifyChain());
+
+// Consent management: every purpose needs a lawful-basis record before
+// it runs. Screening without a record is blocked by name; after capture
+// it runs on legal_obligation. Withdrawal stops marketing (consent)
+// while the AML purposes continue, named on the receipt.
+const consentEngine = new KycEngine(watchlist, "demo-webhook-secret");
+const consentDay = new Date(Date.UTC(2026, 0, 1));
+console.log("screening without basis record:",
+  consentEngine.consent.checkPurpose("person-demo-1", "screening", consentDay).reasonCode);
+for (const purpose of ["identity_verification", "screening", "transaction_monitoring", "marketing"] as const) {
+  consentEngine.consent.capture(
+    { personKey: "person-demo-1", purpose, channel: "web", evidenceRef: `demo-${purpose}` },
+    consentDay,
+  );
+}
+console.log("screening with basis record:",
+  consentEngine.consent.requirePurpose("person-demo-1", "screening", consentDay).lawfulBasis,
+  "allowed");
+const withdrawal = consentEngine.consent.withdraw(
+  "person-demo-1",
+  { channel: "web" },
+  new Date(consentDay.getTime() + dayMs),
+);
+console.log("withdrawal stopped:", withdrawal.stoppedPurposes,
+  "continuing:", withdrawal.continuingPurposes.map((c) => `${c.purpose}:${c.lawfulBasis}`),
+  "recordsRetained:", withdrawal.recordsRetained);
+console.log("marketing after withdrawal:",
+  consentEngine.consent.checkPurpose("person-demo-1", "marketing", consentDay).reasonCode,
+  "screening still allowed:",
+  consentEngine.consent.checkPurpose("person-demo-1", "screening", consentDay).allowed,
+  "audit chain valid:", consentEngine.audit.verifyChain());

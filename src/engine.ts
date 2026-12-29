@@ -114,6 +114,10 @@ import {
   type RetentionScheduleInput,
 } from "./retention.js";
 import {
+  ConsentRegistry,
+  type ConsentPolicyInput,
+} from "./consent.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -371,6 +375,12 @@ export class KycEngine {
    * by the caller; the engine does not copy applicant PII into it.
    */
   readonly retention: DataRetentionRegistry;
+  /**
+   * Consent / lawful-basis registry sharing this engine's audit
+   * chain (see consent.ts). Callers capture per purpose and gate
+   * screening/monitoring entry points with requirePurpose.
+   */
+  readonly consent: ConsentRegistry;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -419,6 +429,12 @@ export class KycEngine {
        * schedules throw at construction (fail-closed).
        */
       retention?: RetentionScheduleInput;
+      /**
+       * Caller-injected consent policy (purpose lawful bases, notice
+       * versions, validity windows); partial merges over sample
+       * defaults, malformed policies throw at construction.
+       */
+      consent?: ConsentPolicyInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -444,6 +460,10 @@ export class KycEngine {
     this.cddPolicy = opts.cddPolicy ? resolveCddPolicy(opts.cddPolicy) : null;
     this.retention = new DataRetentionRegistry({
       schedule: opts.retention,
+      audit: this.audit,
+    });
+    this.consent = new ConsentRegistry({
+      policy: opts.consent,
       audit: this.audit,
     });
   }

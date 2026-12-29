@@ -16,7 +16,8 @@ clearance with scoped expiring suppression, event-driven perpetual-KYC
 review triggers, country/jurisdiction risk scoring against an injected
 versioned table, risk-based CDD tiering with an enhanced-due-diligence
 evidence gate, data-retention schedules with legal hold and
-AML-override erasure handling, a tamper-evident audit
+AML-override erasure handling, consent management with purpose
+gating and withdrawal handling, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -335,6 +336,38 @@ account is approved.
   `rec-id-1:LEGAL_HOLD_ACTIVE` held; after hold release on day 32
   erasure zeroes `[documentNumber, fullName]`, leaving tombstone
   `c8d5ebd71e10021a…` and an audit chain that still verifies.
+- **Consent management & purpose gating** — every processing purpose
+  (`identity_verification` / `screening` / `transaction_monitoring` /
+  `marketing`) needs a lawful-basis record for the person before it
+  runs. Caller-injected policy (`consent: { version, purposes }`)
+  assigns each purpose a basis — sample policy: the AML purposes run
+  on `legal_obligation`, marketing on `consent` with 365-day validity;
+  malformed policy (unknown purpose/basis, blank notice version,
+  non-positive validity) throws fail-closed. `consent.capture(...)`
+  pins notice version, channel, evidence reference, and capture
+  instant, storing the person key only as a SHA-256 hash; capturing
+  against a non-current notice version is refused as `CONSENT_STALE`.
+  `consent.requirePurpose(personKey, purpose, now)` is the gate for
+  screening/monitoring entry points: no record fails closed as
+  `CONSENT_REQUIRED` (denial audited), withdrawn consent as
+  `CONSENT_WITHDRAWN`, a notice-version bump makes older captures
+  stale (consent-basis processing stops until recapture;
+  legal-obligation processing continues with `recaptureRequired`
+  flagged), and consent expires at the exact validity boundary
+  (`CONSENT_EXPIRED`). `consent.withdraw(...)` stops optional
+  purposes immediately and returns a receipt naming the
+  legal-obligation purposes that continue with their basis; it
+  deletes nothing — capture history stays and existing records
+  remain governed by the retention schedule. `consent.consentReport(now)`
+  counts latest records by purpose, notice version, and
+  active/withdrawn/stale/expired bucket. Worked example (demo):
+  screening with no basis record is `CONSENT_REQUIRED`; after capture
+  it runs on `legal_obligation`; withdrawal stops `[marketing]` while
+  identity verification, screening, and transaction monitoring
+  continue as `legal_obligation`, marketing then reads
+  `CONSENT_WITHDRAWN`, and the audit chain still verifies. Which
+  purposes are consent-basis is caller sample policy, not legal
+  advice.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -629,6 +662,30 @@ retentionEngine.retention.requestErasure("rec-id-1",
 // PII fields now "", audit chain still verifies.
 ```
 
+Consent gating runs against the same audit chain:
+
+```ts
+const consentEngine = new KycEngine(wl, secret);
+consentEngine.consent.checkPurpose("person-1", "screening", now);
+// { allowed: false, reasonCode: "CONSENT_REQUIRED",
+//   lawfulBasis: "legal_obligation", ... }
+for (const purpose of ["identity_verification", "screening",
+  "transaction_monitoring", "marketing"] as const) {
+  consentEngine.consent.capture(
+    { personKey: "person-1", purpose, channel: "web",
+      evidenceRef: `demo-${purpose}` }, now);
+}
+consentEngine.consent.requirePurpose("person-1", "screening", now);
+// { allowed: true, lawfulBasis: "legal_obligation", ... }
+consentEngine.consent.withdraw("person-1", { channel: "web" }, later);
+// { stoppedPurposes: ["marketing"],
+//   continuingPurposes: [{ purpose: "identity_verification",
+//     lawfulBasis: "legal_obligation", ... }, ... screening,
+//     transaction_monitoring], recordsRetained: true, ... }
+consentEngine.consent.checkPurpose("person-1", "marketing", later);
+// { allowed: false, reasonCode: "CONSENT_WITHDRAWN", ... }
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -739,6 +796,14 @@ retentionEngine.retention.requestErasure("rec-id-1",
   (relationship end vs record creation). The tombstone content hash
   is a commitment to the erased content, not anonymization — treat
   tombstones as pseudonymous data.
+- Consent management is an **in-memory registry that records and
+  gates**; it does not send privacy notices or reach into the systems
+  that actually process data, so entry points must call
+  `requirePurpose` for the gate to bite. The purpose-to-basis
+  assignment, notice versions, and validity windows are caller
+  sample policy, **not legal advice**. Person keys are stored as
+  unsalted SHA-256 hashes — pseudonymous, not anonymous; a caller
+  with guessable keys should pass a pre-hashed opaque key.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -748,7 +813,7 @@ retentionEngine.retention.requestErasure("rec-id-1",
 
 ## Tests
 
-298 behavior tests cover MRZ/ID check-digit verification and tamper
+310 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -836,7 +901,15 @@ fail-closed, exact-expiry boundary, in-window erasure refusal named
 records in the disposition report and erasure path, hold release,
 post-erasure PII zeroing with named fields, PII-free hash tombstone,
 audit chain still verifying after erasure, repeat-erasure
-idempotence, engine audit-chain integration), and full engine flows
+idempotence, engine audit-chain integration), consent management
+(no-record gate denial named `CONSENT_REQUIRED` for screening and
+monitoring, legal-obligation basis carriage, withdrawal stopping
+optional purposes while AML purposes continue on the receipt,
+withdrawal retaining history, recapture superseding, notice-version
+staleness with legal-obligation recapture flag, exact-expiry
+boundary, report recount by purpose/version/bucket, raw person key
+absent from records/report/audit, malformed policy and record
+fail-closed), and full engine flows
 (approve / review / reject).
 
 MIT
