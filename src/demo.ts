@@ -425,3 +425,47 @@ console.log("marketing after withdrawal:",
   "screening still allowed:",
   consentEngine.consent.checkPurpose("person-demo-1", "screening", consentDay).allowed,
   "audit chain valid:", consentEngine.audit.verifyChain());
+
+// Adverse-action notice + appeal window: a screening-hit rejection
+// renders a customer-facing notice from the top reason codes. The
+// watchlist entry id never enters the notice; the seal digest lands
+// in the audit chain. An appeal moves the case to APPEAL_OPEN and
+// freezes automatic closure; overturning routes to manual review.
+const adverseWatchlist = new Watchlist();
+adverseWatchlist.load(
+  [...SAMPLE_WATCHLIST, { id: "SMP-101", name: "Anna Maria Eriksson", category: "sanctions", program: "SAMPLE" }],
+  "sample-v2",
+);
+const adverseEngine = new KycEngine(adverseWatchlist, "demo-webhook-secret");
+const adverseOutcome = adverseEngine.verify(
+  {
+    declaredName: "Anna Maria Eriksson",
+    declaredDob: "1974-08-12",
+    mrzLine1: "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<",
+    mrzLine2: "L898902C36UTO7408122F1204159ZE184226B<<<<<10",
+  },
+  now,
+);
+const notice = adverseEngine.issueAdverseActionNotice(adverseOutcome.case.id, "reject", now);
+console.log("adverse case:", adverseOutcome.case.id, adverseOutcome.case.state,
+  "hit entries (internal):", adverseOutcome.case.screeningHitEntryIds);
+console.log("notice:", notice.id, "|", notice.headline,
+  "| reasons:", notice.reasons.map((r) => r.code),
+  "| appeal by:", notice.appealDeadline,
+  "| seal:", notice.seal.digest.slice(0, 16) + "…",
+  "| entry id in notice:", JSON.stringify(notice).includes("SMP-101"));
+const appealDay = new Date(now.getTime() + 5 * dayMs);
+adverseEngine.adverseActions.registerAppeal(notice.id, { channel: "web" }, appealDay);
+console.log("appeal registered: case state", adverseEngine.cases.get(adverseOutcome.case.id).state,
+  "auto-close frozen:", adverseEngine.adverseActions.isAutoCloseFrozen(adverseOutcome.case.id));
+const sweep = adverseEngine.adverseActions.sweepAutoClose(new Date(now.getTime() + 45 * dayMs));
+console.log("auto-close sweep past deadline: closed", sweep.closedNoticeIds,
+  "frozen", sweep.frozenAppealNoticeIds);
+const decidedNotice = adverseEngine.adverseActions.decideAppeal(
+  notice.id,
+  { outcome: "overturn", reviewer: "rev-demo", reason: "namesake confirmed" },
+  new Date(now.getTime() + 6 * dayMs),
+);
+console.log("appeal decided:", decidedNotice.status,
+  "case state:", adverseEngine.cases.get(adverseOutcome.case.id).state,
+  "audit chain valid:", adverseEngine.audit.verifyChain());

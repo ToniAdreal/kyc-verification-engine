@@ -23,4 +23,5 @@ export * from "./country-risk.js";
 export * from "./cdd.js";
 export * from "./retention.js";
 export * from "./consent.js";
+export * from "./adverse-action.js";
 export * from "./engine.js";

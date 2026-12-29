@@ -118,6 +118,13 @@ import {
   type ConsentPolicyInput,
 } from "./consent.js";
 import {
+  AdverseActionRegistry,
+  AdverseActionError,
+  type AdverseActionNotice,
+  type AdverseActionPolicyInput,
+  type AdverseDecisionType,
+} from "./adverse-action.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -381,6 +388,13 @@ export class KycEngine {
    * screening/monitoring entry points with requirePurpose.
    */
   readonly consent: ConsentRegistry;
+  /**
+   * Adverse-action notice / appeal registry sharing this engine's
+   * audit chain and case store (see adverse-action.ts). Notices are
+   * issued from recorded case risk reasons; appeal registration
+   * moves the case to APPEAL_OPEN and freezes automatic closure.
+   */
+  readonly adverseActions: AdverseActionRegistry;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -435,6 +449,12 @@ export class KycEngine {
        * defaults, malformed policies throw at construction.
        */
       consent?: ConsentPolicyInput;
+      /**
+       * Caller-injected adverse-action policy (reason templates,
+       * max reasons shown, appeal window days); partial merges over
+       * sample defaults, malformed policies throw at construction.
+       */
+      adverseAction?: AdverseActionPolicyInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -465,6 +485,11 @@ export class KycEngine {
     this.consent = new ConsentRegistry({
       policy: opts.consent,
       audit: this.audit,
+    });
+    this.adverseActions = new AdverseActionRegistry({
+      policy: opts.adverseAction,
+      audit: this.audit,
+      cases: this.cases,
     });
   }
 
@@ -588,6 +613,44 @@ export class KycEngine {
       now,
     );
     return bundle;
+  }
+
+  /**
+   * Issue the customer-facing adverse-action notice for a decided
+   * case from its recorded risk reasons. Internal signal detail on
+   * the case (screening hit entry ids, device hash prefix) is handed
+   * to the registry as internalSignals and dropped there — it never
+   * enters the notice. Fails closed when the case has no recorded
+   * risk assessment to explain, and an "approve" decision is refused
+   * by name in the registry.
+   */
+  issueAdverseActionNotice(
+    caseId: string,
+    decision: AdverseDecisionType | "approve",
+    now = new Date(),
+  ): AdverseActionNotice {
+    const c = this.cases.get(caseId);
+    if (!c.risk || c.risk.reasons.length === 0) {
+      throw new AdverseActionError(
+        "ADVERSE_ACTION_INVALID_INPUT",
+        `case ${caseId} has no recorded risk reasons; adverse-action notice refused`,
+      );
+    }
+    return this.adverseActions.issueNotice(
+      {
+        caseId,
+        decision,
+        reasons: c.risk.reasons,
+        internalSignals: {
+          screeningHitEntryIds: c.screeningHitEntryIds,
+          screeningListVersion: c.screeningListVersion,
+          deviceHashPrefix: c.device?.deviceHashPrefix ?? null,
+          riskScore: c.risk.score,
+          riskBand: c.risk.band,
+        },
+      },
+      now,
+    );
   }
 
   /** False-positive clearance book: active / expired / expiring soon. */

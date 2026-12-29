@@ -17,7 +17,8 @@ review triggers, country/jurisdiction risk scoring against an injected
 versioned table, risk-based CDD tiering with an enhanced-due-diligence
 evidence gate, data-retention schedules with legal hold and
 AML-override erasure handling, consent management with purpose
-gating and withdrawal handling, a tamper-evident audit
+gating and withdrawal handling, adverse-action notices with appeal
+windows rendered from risk reason codes, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -368,6 +369,42 @@ account is approved.
   `CONSENT_WITHDRAWN`, and the audit chain still verifies. Which
   purposes are consent-basis is caller sample policy, not legal
   advice.
+- **Adverse-action notices & appeal windows** — a `reject` /
+  `restrict` / `step_up_failed` decision renders a customer-facing
+  notice (`engine.adverseActions`, or
+  `engine.issueAdverseActionNotice(caseId, decision, now)` from the
+  case's recorded risk reasons): reasons are merged by code, ranked
+  by contributed points (code-ascending tie-break), truncated to
+  the policy's `maxReasons` (sample 4, omitted count named), and
+  mapped through customer-readable templates. Scoring points and
+  internal signal detail — watchlist entry ids, device fingerprints
+  or hash prefixes, screening scores — never enter the notice, the
+  rendered text, or the audit payload; screening wording says
+  nothing about watchlists. An `approve` decision is refused by
+  name (`ADVERSE_ACTION_NOT_APPLICABLE`). The appeal window is
+  `[issuedAt, issuedAt + appealWindowDays)` (sample 30 days; the
+  deadline instant itself is already `APPEAL_WINDOW_CLOSED`).
+  Registering an appeal moves the case to `APPEAL_OPEN` (it joins
+  the review queue) and freezes automatic closure:
+  `sweepAutoClose(now)` closes unappealed notices past their
+  deadline but never an open appeal. Uphold restores the pre-appeal
+  state; overturn routes a rejection to `MANUAL_REVIEW` for a fresh
+  decision (never auto-approve) and restores `APPROVED` for an
+  overturned restriction, in both cases without extending the
+  verification validity window. The issued copy is SHA-256 sealed
+  over its canonical issuance fields (`verifyAdverseNoticeSeal`);
+  the audit chain carries the notice id and seal digest, not the
+  customer text, and the SAR evidence bundle likewise carries only
+  id + digest in its audit slice, naming the notice text in its
+  `redactions`. Worked example (demo): a screening-hit rejection
+  issues `NOTICE-1` — "We are unable to open your account", reasons
+  `[SCREENING_HIT_HIGH]`, appeal by `2011-01-31`, seal
+  `f6dd64b4c238d5cc…`, entry id absent from the notice; an appeal on
+  day 5 moves the case to `APPEAL_OPEN` with auto-close frozen (a
+  day-45 sweep closes nothing, freezes `[NOTICE-1]`); overturning
+  leaves the case in `MANUAL_REVIEW` with the audit chain valid.
+  Templates, headlines, and window length are caller sample policy,
+  not regulator-prescribed wording.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -686,6 +723,23 @@ consentEngine.consent.checkPurpose("person-1", "marketing", later);
 // { allowed: false, reasonCode: "CONSENT_WITHDRAWN", ... }
 ```
 
+Adverse-action notices render from the case's recorded reason codes
+against the same audit chain:
+
+```ts
+const notice = engine.issueAdverseActionNotice(caseId, "reject", now);
+// { id: "NOTICE-1", headline: "We are unable to open your account",
+//   reasons: [{ code: "SCREENING_HIT_HIGH", text: "We were unable to
+//   verify your identity against the information available to us." }],
+//   appealDeadline: "2011-01-31T00:00:00.000Z", seal: { digest: "f6dd…" } }
+// The watchlist entry id that caused the hit is not in the notice.
+engine.adverseActions.registerAppeal(notice.id, { channel: "web" }, day5);
+// case -> APPEAL_OPEN, automatic closure frozen
+engine.adverseActions.decideAppeal(notice.id,
+  { outcome: "overturn", reviewer: "rev-1", reason: "namesake confirmed" }, day6);
+// case -> MANUAL_REVIEW for a fresh decision (never auto-approved)
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -804,6 +858,12 @@ consentEngine.consent.checkPurpose("person-1", "marketing", later);
   sample policy, **not legal advice**. Person keys are stored as
   unsalted SHA-256 hashes — pseudonymous, not anonymous; a caller
   with guessable keys should pass a pre-hashed opaque key.
+- Adverse-action templates, headlines, `maxReasons`, and the appeal
+  window are **caller sample policy, not regulator-prescribed
+  wording and not legal advice**; the registry renders and records
+  but does not deliver the notice to the customer, and appeal
+  outcomes are supplied by a named reviewer, not decided by the
+  engine.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -813,7 +873,7 @@ consentEngine.consent.checkPurpose("person-1", "marketing", later);
 
 ## Tests
 
-310 behavior tests cover MRZ/ID check-digit verification and tamper
+326 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -909,7 +969,13 @@ withdrawal retaining history, recapture superseding, notice-version
 staleness with legal-obligation recapture flag, exact-expiry
 boundary, report recount by purpose/version/bucket, raw person key
 absent from records/report/audit, malformed policy and record
-fail-closed), and full engine flows
+fail-closed), adverse-action notices and appeals (reason ranking /
+merge / truncation, internal signal detail absent from notice /
+rendering / audit, approve refused by name, exact appeal-deadline
+boundary, APPEAL_OPEN freezing automatic closure, uphold/overturn
+case write-back with validity preserved, seal recomputation and
+byte-identical reissue, customer text absent from the SAR bundle,
+malformed policy/input fail-closed), and full engine flows
 (approve / review / reject).
 
 MIT

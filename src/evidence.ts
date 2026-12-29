@@ -24,6 +24,11 @@
  *   of birth and the proof-of-address street address never enter the
  *   bundle, and the device fingerprint appears only as its hash
  *   prefix. Every exclusion is named in `redactions`.
+ * - Adverse-action composition: the customer-facing notice text
+ *   (adverse-action.ts) never enters the bundle. The audit slice
+ *   carries the notice id and seal digest from issuance/appeal
+ *   events, so a reviewer can correlate the sealed customer copy
+ *   without the bundle becoming a customer-visible document.
  * - A case with no confirmed-suspicious disposition exports as
  *   `preliminary`, with the reasons named; the bundle never presents
  *   an unconfirmed case as confirmed.
@@ -293,6 +298,7 @@ export function buildEvidenceBundle(input: EvidenceBundleInput): EvidenceBundle 
       "date of birth",
       "proof-of-address street address (never stored)",
       "raw device fingerprint (hash prefix only)",
+      "adverse-action customer notice text (notice id and seal digest only, in audit slice)",
     ],
   };
 

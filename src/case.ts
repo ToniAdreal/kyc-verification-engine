@@ -28,20 +28,25 @@ export type CaseState =
   /** Approved case whose risk-tiered validity ran out; re-KYC refresh due. */
   | "REFRESH_DUE"
   | "APPROVED"
-  | "REJECTED";
+  | "REJECTED"
+  /** Adverse decision under customer appeal (see adverse-action.ts). */
+  | "APPEAL_OPEN";
 
 const TRANSITIONS: Record<CaseState, CaseState[]> = {
   PENDING: ["DOCUMENT_CHECK"],
   DOCUMENT_CHECK: ["SCREENING", "REJECTED"],
   SCREENING: ["APPROVED", "MANUAL_REVIEW", "REJECTED"],
-  MANUAL_REVIEW: ["APPROVED", "REJECTED"],
+  MANUAL_REVIEW: ["APPROVED", "REJECTED", "APPEAL_OPEN"],
   // APPROVED is terminal for the onboarding flow, but ongoing monitoring
   // may reopen it when a watchlist update produces a new hit, and the
   // periodic-refresh scheduler may move it to REFRESH_DUE when its
   // risk-tiered validity runs out. Clearing a monitoring hit never
   // auto-restores: REVIEW_REQUIRED -> APPROVED requires an explicit
   // reviewer confirmation (see KycEngine).
-  APPROVED: ["REVIEW_REQUIRED", "REFRESH_DUE"],
+  // APPROVED -> APPEAL_OPEN is a restriction/step-up appeal on an
+  // approved case; the appeal decision restores APPROVED without
+  // granting a fresh validity window (see transition()).
+  APPROVED: ["REVIEW_REQUIRED", "REFRESH_DUE", "APPEAL_OPEN"],
   REVIEW_REQUIRED: ["APPROVED", "REJECTED", "MANUAL_REVIEW", "REFRESH_DUE"],
   // Refresh re-runs the full flow on the same case
   // (REFRESH_DUE -> DOCUMENT_CHECK -> SCREENING -> decision); there is
@@ -49,7 +54,15 @@ const TRANSITIONS: Record<CaseState, CaseState[]> = {
   // verification cannot be renewed without re-verification. A watchlist
   // hit landing while refresh is pending escalates to REVIEW_REQUIRED.
   REFRESH_DUE: ["DOCUMENT_CHECK", "REVIEW_REQUIRED", "MANUAL_REVIEW", "REJECTED"],
-  REJECTED: [],
+  // REJECTED is terminal for the onboarding flow, but the customer
+  // may appeal the adverse decision inside its appeal window.
+  REJECTED: ["APPEAL_OPEN"],
+  // Appeal decision: uphold restores the pre-appeal state, overturn
+  // routes to MANUAL_REVIEW (or back to APPROVED for an overturned
+  // restriction). There is deliberately no APPEAL_OPEN -> SCREENING
+  // edge: an overturned rejection is re-decided, not re-screened
+  // silently.
+  APPEAL_OPEN: ["APPROVED", "REJECTED", "MANUAL_REVIEW"],
 };
 
 export class IllegalTransitionError extends Error {
@@ -182,17 +195,29 @@ export class CaseStore {
     const from = c.state;
     c.state = to;
     const now = opts.now ?? new Date();
-    if (to === "MANUAL_REVIEW" || to === "REVIEW_REQUIRED" || to === "REFRESH_DUE") {
+    if (
+      to === "MANUAL_REVIEW" ||
+      to === "REVIEW_REQUIRED" ||
+      to === "REFRESH_DUE" ||
+      to === "APPEAL_OPEN"
+    ) {
       c.enteredReviewAt = now;
     }
     if (to === "APPROVED" || to === "REJECTED" || to === "MANUAL_REVIEW")
       c.decisionReason = opts.reason ?? null;
-    if (to === "APPROVED" && from !== "REVIEW_REQUIRED" && c.kind !== "alert") {
+    if (
+      to === "APPROVED" &&
+      from !== "REVIEW_REQUIRED" &&
+      from !== "APPEAL_OPEN" &&
+      c.kind !== "alert"
+    ) {
       // Grant a fresh validity window at the band this approval carries
       // (recorded risk; "low" when a bare CaseStore approval has none).
       // REVIEW_REQUIRED -> APPROVED is a monitoring restore, not a fresh
       // verification, so it preserves the original window: if that
       // window already ran out, the next refresh tick still fires.
+      // APPEAL_OPEN -> APPROVED likewise preserves the window: an
+      // appeal outcome is not a re-verification.
       const band = c.risk?.band ?? "low";
       c.verifiedAt = now;
       c.verifiedRiskBand = band;
@@ -276,7 +301,10 @@ export class CaseStore {
     return [...this.cases.values()]
       .filter(
         (c) =>
-          c.state === "MANUAL_REVIEW" || c.state === "REVIEW_REQUIRED" || c.state === "REFRESH_DUE",
+          c.state === "MANUAL_REVIEW" ||
+          c.state === "REVIEW_REQUIRED" ||
+          c.state === "REFRESH_DUE" ||
+          c.state === "APPEAL_OPEN",
       )
       .sort((a, b) => (a.enteredReviewAt?.getTime() ?? 0) - (b.enteredReviewAt?.getTime() ?? 0));
   }
@@ -284,7 +312,10 @@ export class CaseStore {
   isSlaBreached(id: string, now = new Date()): boolean {
     const c = this.get(id);
     if (
-      (c.state !== "MANUAL_REVIEW" && c.state !== "REVIEW_REQUIRED" && c.state !== "REFRESH_DUE") ||
+      (c.state !== "MANUAL_REVIEW" &&
+        c.state !== "REVIEW_REQUIRED" &&
+        c.state !== "REFRESH_DUE" &&
+        c.state !== "APPEAL_OPEN") ||
       !c.enteredReviewAt
     )
       return false;
