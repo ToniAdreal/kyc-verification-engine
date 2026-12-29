@@ -88,7 +88,8 @@ export type FourEyesErrorCode =
   | "SEGREGATION_OF_DUTIES"
   | "NOT_THE_MAKER"
   | "PROPOSAL_EXPIRED"
-  | "FOUR_EYES_REQUIRED";
+  | "FOUR_EYES_REQUIRED"
+  | "EDD_EVIDENCE_REQUIRED";
 
 export class FourEyesError extends Error {
   readonly code: FourEyesErrorCode;
@@ -294,6 +295,7 @@ export class MakerCheckerReview {
     this.assertCheckerDiffers(proposal, checkerId);
     const c = this.cases.get(caseId);
     this.assertInReview(c, "confirm a decision for");
+    this.assertEddGate(c, proposal.decision);
     proposal.status = "CONFIRMED";
     proposal.checker = checkerId;
     proposal.resolvedAt = now.toISOString();
@@ -401,6 +403,7 @@ export class MakerCheckerReview {
     }
     const c = this.cases.get(caseId);
     this.assertInReview(c, "decide");
+    this.assertEddGate(c, decision);
     if (this.requiresFourEyes(caseId, decision)) {
       throw new FourEyesError(
         "FOUR_EYES_REQUIRED",
@@ -424,6 +427,20 @@ export class MakerCheckerReview {
       reason: `manual ${decision.toLowerCase()} by ${reviewerId} — ${reason.trim()}`,
       now,
     });
+  }
+
+  /**
+   * EDD gate composition: maker-checker approval never overrides a
+   * blocked enhanced-due-diligence gate. Rejection stays available;
+   * approval waits for submitEddEvidence to satisfy the gate.
+   */
+  private assertEddGate(c: KycCase, decision: FourEyesDecision): void {
+    if (decision === "APPROVED" && c.cdd?.approvalBlocked) {
+      throw new FourEyesError(
+        "EDD_EVIDENCE_REQUIRED",
+        `case ${c.id} is enhanced CDD with EDD evidence missing (${c.cdd.missingEvidence.join(", ")}); approval is blocked until the EDD gate is satisfied`,
+      );
+    }
   }
 
   /** The case's live (pending, unexpired) proposal, or null. */

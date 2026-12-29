@@ -113,6 +113,7 @@ export interface EvidenceBundle {
   proofOfAddress: KycCase["proofOfAddress"];
   device: KycCase["device"];
   countryRisk: KycCase["countryRisk"];
+  cdd: KycCase["cdd"];
   transactionMonitoring: {
     alerts: {
       id: string;
@@ -256,6 +257,7 @@ export function buildEvidenceBundle(input: EvidenceBundleInput): EvidenceBundle 
     proofOfAddress: jsonCopy(c.proofOfAddress),
     device: jsonCopy(c.device),
     countryRisk: jsonCopy(c.countryRisk),
+    cdd: jsonCopy(c.cdd),
     transactionMonitoring: {
       alerts: input.alerts.map((a) => ({
         id: a.id,

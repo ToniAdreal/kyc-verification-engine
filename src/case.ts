@@ -16,6 +16,7 @@ import type { AmlAssessment } from "./aml.js";
 import type { DeviceAssessment } from "./device.js";
 import type { ProofOfAddressAssessment } from "./proof-of-address.js";
 import type { CountryRiskAssessment } from "./country-risk.js";
+import type { CddAssessment } from "./cdd.js";
 
 export type CaseState =
   | "PENDING"
@@ -117,6 +118,11 @@ export interface KycCase {
    * table configured.
    */
   countryRisk: CountryRiskAssessment | null;
+  /**
+   * CDD tier + EDD gate verdict from the last verification; null when
+   * the engine has no CDD policy configured.
+   */
+  cdd: CddAssessment | null;
 }
 
 export class CaseStore {
@@ -157,6 +163,7 @@ export class CaseStore {
       proofOfAddress: null,
       device: null,
       countryRisk: null,
+      cdd: null,
     };
     this.cases.set(id, c);
     this.audit.append(id, "transition", { from: null, to: "PENDING" }, now);
@@ -178,7 +185,8 @@ export class CaseStore {
     if (to === "MANUAL_REVIEW" || to === "REVIEW_REQUIRED" || to === "REFRESH_DUE") {
       c.enteredReviewAt = now;
     }
-    if (to === "APPROVED" || to === "REJECTED") c.decisionReason = opts.reason ?? null;
+    if (to === "APPROVED" || to === "REJECTED" || to === "MANUAL_REVIEW")
+      c.decisionReason = opts.reason ?? null;
     if (to === "APPROVED" && from !== "REVIEW_REQUIRED" && c.kind !== "alert") {
       // Grant a fresh validity window at the band this approval carries
       // (recorded risk; "low" when a bare CaseStore approval has none).
@@ -247,6 +255,11 @@ export class CaseStore {
   /** Record the country-risk verdict on the case. */
   recordCountryRisk(id: string, countryRisk: CountryRiskAssessment): void {
     this.get(id).countryRisk = countryRisk;
+  }
+
+  /** Record the CDD tier / EDD gate verdict on the case. */
+  recordCdd(id: string, cdd: CddAssessment): void {
+    this.get(id).cdd = cdd;
   }
 
   recordRisk(id: string, risk: RiskAssessment, now = new Date()): void {

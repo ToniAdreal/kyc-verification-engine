@@ -30,6 +30,10 @@ export interface DecisionWebhook {
   perpetualTriggerType?: string;
   perpetualScope?: string;
   perpetualSlaDueAt?: string;
+  /** CDD tier behind the decision, when a CDD policy is configured. */
+  cddTier?: string;
+  /** EDD gate status (e.g. EDD_EVIDENCE_REQUIRED), when configured. */
+  cddGateStatus?: string;
   idempotencyKey: string;
 }
 

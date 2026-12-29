@@ -14,7 +14,8 @@ source-of-funds consistency checks, proof-of-address verification
 fingerprint linkage across identities, screening false-positive
 clearance with scoped expiring suppression, event-driven perpetual-KYC
 review triggers, country/jurisdiction risk scoring against an injected
-versioned table, a tamper-evident audit
+versioned table, risk-based CDD tiering with an enhanced-due-diligence
+evidence gate, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -273,6 +274,34 @@ account is approved.
   Eriksson resident in ESP scores `COUNTRY_RISK_HIGH` 40 and routes
   to manual review; resident in XXX she is rejected with the table
   version named in the decision reason.
+- **CDD tiering & EDD evidence gate** — with a caller-injected policy
+  (`cddPolicy: { version, simplifiedMaxScore, enhancedMinScore }`,
+  sample defaults 9 / 30), the risk score decides diligence depth, not
+  only approve / review / reject: simplified (low score, no hard
+  signal; identity document only, proof of address explicitly not
+  required), standard (adds proof of address and consistent source of
+  funds), and enhanced (score at/above the threshold, or a hard signal
+  at any score — PEP hit, high-risk jurisdiction, high-severity
+  adverse media — each named, e.g. `CDD_ENHANCED_PEP`). Enhanced adds
+  a source-of-wealth declaration and a named senior approver, and
+  carries a hard gate: while EDD evidence is missing the case parks in
+  manual review as `EDD_EVIDENCE_REQUIRED` with the missing checklist
+  items named, auto-approval is refused, and maker-checker approval
+  cannot override it. `engine.submitEddEvidence(caseId, evidence)`
+  recomputes the gate from the original score/signals/policy (evidence
+  cannot re-tier the case); satisfying it resumes a low-band case
+  straight to approval with a signed webhook, while a medium-band case
+  stays in review, now approvable. The verdict lands on outcome/case
+  (`outcome.cdd` / `case.cdd`), in the audit chain
+  (`cdd_tier_determined` / `edd_evidence_submitted`), in the decision
+  webhook (`cddTier` / `cddGateStatus` + reason codes), and in the SAR
+  evidence bundle. No policy configured means a null verdict and no
+  gate. Worked example: Anna Eriksson with a high-severity adverse-media
+  hit scores 15 (low band) but tiers enhanced on the hard signal and
+  parks at the EDD gate; supplying proof of address, consistent source
+  of funds, source of wealth, and a senior approver satisfies the gate
+  and she approves. Thresholds and checklists are caller-injected
+  sample policy, not regulatory text.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -314,7 +343,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 260 behavior tests
+npm test        # 279 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -645,7 +674,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-260 behavior tests cover MRZ/ID check-digit verification and tamper
+279 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -723,6 +752,10 @@ single-charge dedupe, cap allocation with prohibited charged first,
 unknown and malformed countries failing closed to manual review,
 prohibited hard rejection on onboarding and at refresh, table version
 in outcome / case / audit / webhook, null verdict with no table
-configured), and full engine flows (approve / review / reject).
+configured), CDD tiering and the EDD evidence gate (exact score
+boundaries, hard-signal escalation, simplified proof-of-address
+exemption, gate parking and evidence-driven resume, four-eyes
+non-override, audit/webhook/bundle carriage), and full engine flows
+(approve / review / reject).
 
 MIT

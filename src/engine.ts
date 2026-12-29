@@ -101,6 +101,15 @@ import {
   type CountryRiskTableInput,
 } from "./country-risk.js";
 import {
+  assessCddTier,
+  resolveCddPolicy,
+  withCddEvidence,
+  type CddAssessment,
+  type CddEvidence,
+  type CddPolicy,
+  type CddPolicyInput,
+} from "./cdd.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -148,6 +157,13 @@ export interface ApplicantInput {
    * Only scored when the engine has a country-risk table configured.
    */
   residenceCountry?: string;
+  /**
+   * Enhanced-due-diligence evidence supplied up front (source-of-wealth
+   * declaration, named senior approver). Only consulted when the
+   * engine has a CDD policy configured and the case tiers enhanced;
+   * missing items can be supplied later via submitEddEvidence().
+   */
+  cddEvidence?: Pick<CddEvidence, "sourceOfWealthDeclared" | "seniorApprovalBy">;
 }
 
 /** What a refresh re-verification did to the previous validity window. */
@@ -185,6 +201,8 @@ export interface VerificationOutcome {
    * country-risk table configured (no table, no signal).
    */
   countryRisk: CountryRiskAssessment | null;
+  /** CDD tier + EDD gate verdict; null when no CDD policy configured. */
+  cdd: CddAssessment | null;
   risk: RiskAssessment;
   webhook: SignedWebhook;
   /** Present only when this outcome came from refreshCase(). */
@@ -288,6 +306,19 @@ export interface WatchlistRescreenReport {
   webhooks: SignedWebhook[];
 }
 
+export interface EddEvidenceOutcome {
+  cdd: CddAssessment;
+  caseState: CaseState;
+  /** True when this submission satisfied the EDD gate. */
+  gateSatisfied: boolean;
+  /**
+   * Signed approval webhook when satisfying the gate resumed a
+   * low-band case straight to APPROVED; null while evidence is still
+   * missing or the case remains in manual review for a reviewer.
+   */
+  webhook: SignedWebhook | null;
+}
+
 export class KycEngine {
   readonly audit = new AuditLog();
   readonly cases: CaseStore;
@@ -325,6 +356,11 @@ export class KycEngine {
    * in which case geography contributes no signal (backward compat).
    */
   readonly countryRiskTable: CountryRiskTable | null;
+  /**
+   * Resolved CDD tiering policy; null when unconfigured, in which
+   * case no tier is determined and no EDD gate applies.
+   */
+  readonly cddPolicy: CddPolicy | null;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -362,6 +398,11 @@ export class KycEngine {
        * country tiers). Omit for no country-risk scoring.
        */
       countryRisk?: CountryRiskTableInput;
+      /**
+       * Risk-based CDD tiering policy (thresholds + version). Omit
+       * for no CDD tiering / EDD gate (backward compat).
+       */
+      cddPolicy?: CddPolicyInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -384,6 +425,7 @@ export class KycEngine {
     this.countryRiskTable = opts.countryRisk
       ? resolveCountryRiskTable(opts.countryRisk)
       : null;
+    this.cddPolicy = opts.cddPolicy ? resolveCddPolicy(opts.cddPolicy) : null;
   }
 
   /**
@@ -806,6 +848,70 @@ export class KycEngine {
   }
 
   /**
+   * Supply missing enhanced-due-diligence evidence for a case parked
+   * by the EDD gate. The tier is recomputed from the original score,
+   * hard signals, and policy (evidence cannot re-tier the case).
+   * When the gate is satisfied and the case is low band, review
+   * resumes automatically to APPROVED with a signed webhook; a
+   * medium-band case stays in manual review for a reviewer, now
+   * approvable through the four-eyes paths.
+   */
+  submitEddEvidence(
+    caseId: string,
+    evidence: CddEvidence,
+    now = new Date(),
+  ): EddEvidenceOutcome {
+    const c = this.cases.get(caseId);
+    if (!c.cdd) {
+      throw new Error(
+        `case ${caseId} has no CDD assessment; submitEddEvidence applies only when a CDD policy is configured`,
+      );
+    }
+    if (c.cdd.tier !== "enhanced") {
+      throw new Error(
+        `case ${caseId} is ${c.cdd.tier} CDD, not enhanced; no EDD gate applies`,
+      );
+    }
+    if (c.state !== "MANUAL_REVIEW") {
+      throw new Error(
+        `case ${caseId} is ${c.state}, not MANUAL_REVIEW; EDD evidence is accepted only while the case awaits review`,
+      );
+    }
+    const updated = withCddEvidence(c.cdd, evidence);
+    this.cases.recordCdd(caseId, updated);
+    this.audit.append(
+      caseId,
+      "edd_evidence_submitted",
+      {
+        tier: updated.tier,
+        gateStatus: updated.gateStatus,
+        missingEvidence: updated.missingEvidence,
+        seniorApprovalBy: updated.evidence.seniorApprovalBy,
+      },
+      now,
+    );
+    const gateSatisfied = !updated.approvalBlocked;
+    let webhook: SignedWebhook | null = null;
+    if (gateSatisfied && c.risk?.band === "low") {
+      this.cases.transition(caseId, "APPROVED", {
+        reason: "auto: EDD evidence satisfied, low risk review resumed",
+        now,
+      });
+      this.duplicates.updateState(caseId, "APPROVED");
+      this.devices.updateState(caseId, "APPROVED");
+      webhook = this.emitDecision(
+        caseId,
+        "kyc.approved",
+        c.risk.band,
+        [...c.risk.reasons.map((r) => r.code), ...updated.reasonCodes, updated.gateStatus],
+        now,
+        { cdd: updated },
+      );
+    }
+    return { cdd: updated, caseState: this.cases.get(caseId).state, gateSatisfied, webhook };
+  }
+
+  /**
    * Decision routing shared by onboarding and refresh. Onboarding:
    * low approves, medium reviews, high rejects. Refresh never
    * auto-rejects an existing customer and never auto-renews above
@@ -816,7 +922,13 @@ export class KycEngine {
     caseId: string,
     risk: RiskAssessment,
     now: Date,
-    opts: { refresh: boolean; label: string; hardRejectReason?: string },
+    opts: {
+      refresh: boolean;
+      label: string;
+      hardRejectReason?: string;
+      /** Enhanced CDD with EDD evidence missing: never auto-approve. */
+      eddBlockedReason?: string;
+    },
   ): DecisionEvent {
     // A prohibited jurisdiction is a hard gate, not a risk band: it
     // rejects outright on onboarding and at refresh alike, never
@@ -824,6 +936,17 @@ export class KycEngine {
     if (opts.hardRejectReason) {
       this.cases.transition(caseId, "REJECTED", { reason: opts.hardRejectReason, now });
       return "kyc.rejected";
+    }
+    if (opts.eddBlockedReason && risk.band !== "high") {
+      // EDD gate: the case parks in manual review under the named
+      // EDD_EVIDENCE_REQUIRED status until submitEddEvidence()
+      // satisfies the gate; a reviewer cannot approve around it
+      // (four-eyes paths enforce the same gate).
+      this.cases.transition(caseId, "MANUAL_REVIEW", {
+        reason: opts.eddBlockedReason,
+        now,
+      });
+      return "kyc.review_required";
     }
     if (risk.band === "low") {
       this.cases.transition(caseId, "APPROVED", { reason: `auto: low ${opts.label}risk`, now });
@@ -909,6 +1032,7 @@ export class KycEngine {
       listVersion?: string;
       refreshDueAt?: string;
       perpetualReview?: PerpetualReview;
+      cdd?: CddAssessment | null;
     } = {},
   ): SignedWebhook {
     const version = (this.decisionVersions.get(caseId) ?? 0) + 1;
@@ -929,6 +1053,9 @@ export class KycEngine {
             perpetualScope: opts.perpetualReview.scope,
             perpetualSlaDueAt: opts.perpetualReview.slaDueAt,
           }
+        : {}),
+      ...(opts.cdd
+        ? { cddTier: opts.cdd.tier, cddGateStatus: opts.cdd.gateStatus }
         : {}),
     });
     this.audit.append(caseId, "webhook_signed", { event, idempotencyKey: webhook.payload.idempotencyKey }, now);
@@ -1649,6 +1776,55 @@ export class KycEngine {
     });
     this.cases.recordRisk(kycCase.id, risk, now);
 
+    // CDD tiering: risk score + hard signals (PEP hit, high-risk
+    // jurisdiction, high-severity adverse media) decide diligence
+    // depth; enhanced cases carry the EDD evidence gate. No policy
+    // configured = null verdict and no gate.
+    const cdd = this.cddPolicy
+      ? assessCddTier(
+          {
+            riskScore: risk.score,
+            hardSignals: {
+              pep: partitioned.activeHits.some((h) => h.category === "pep"),
+              highRiskJurisdiction:
+                countryRisk?.signals.some(
+                  (sig) =>
+                    sig.code === "COUNTRY_RISK_HIGH" ||
+                    sig.code === "PROHIBITED_JURISDICTION",
+                ) ?? false,
+              adverseMedia: aml.adverseMedia.topSeverity === "high",
+            },
+            evidence: {
+              identityDocumentVerified: mrz.valid && !expired,
+              proofOfAddressVerified: proofOfAddress?.accepted ?? false,
+              sourceOfFundsConsistent: aml.sourceOfFunds?.consistent ?? false,
+              sourceOfWealthDeclared: input.cddEvidence?.sourceOfWealthDeclared,
+              seniorApprovalBy: input.cddEvidence?.seniorApprovalBy,
+            },
+          },
+          this.cddPolicy,
+        )
+      : null;
+    if (cdd) {
+      this.cases.recordCdd(kycCase.id, cdd);
+      this.audit.append(
+        kycCase.id,
+        "cdd_tier_determined",
+        {
+          tier: cdd.tier,
+          policyVersion: cdd.policyVersion,
+          riskScore: cdd.riskScore,
+          hardSignals: cdd.hardSignals,
+          reasonCodes: cdd.reasonCodes,
+          requiredEvidence: cdd.requiredEvidence,
+          missingEvidence: cdd.missingEvidence,
+          gateStatus: cdd.gateStatus,
+          approvalBlocked: cdd.approvalBlocked,
+        },
+        now,
+      );
+    }
+
     const event = this.decide(kycCase.id, risk, now, {
       refresh: previousBand !== null,
       label: "",
@@ -1657,12 +1833,27 @@ export class KycEngine {
             hardRejectReason: `auto: prohibited jurisdiction ${countryRisk.prohibitedCountries.join(", ")} (country-risk table ${countryRisk.tableVersion})`,
           }
         : {}),
+      ...(cdd?.approvalBlocked
+        ? {
+            eddBlockedReason: `auto: EDD_EVIDENCE_REQUIRED (enhanced CDD, missing ${cdd.missingEvidence.join(", ")})`,
+          }
+        : {}),
     });
 
     this.duplicates.updateState(kycCase.id, this.cases.get(kycCase.id).state);
     this.devices.updateState(kycCase.id, this.cases.get(kycCase.id).state);
 
-    const webhook = this.emitDecision(kycCase.id, event, risk.band, risk.reasons.map((r) => r.code), now);
+    const webhook = this.emitDecision(
+      kycCase.id,
+      event,
+      risk.band,
+      [
+        ...risk.reasons.map((r) => r.code),
+        ...(cdd ? [...cdd.reasonCodes, cdd.gateStatus] : []),
+      ],
+      now,
+      { cdd },
+    );
     const refresh =
       previousBand !== null ? this.completeRefresh(kycCase.id, previousBand, risk, now) : undefined;
 
@@ -1677,6 +1868,7 @@ export class KycEngine {
       duplicates,
       device,
       countryRisk,
+      cdd,
       risk,
       webhook,
       ...(refresh ? { refresh } : {}),
