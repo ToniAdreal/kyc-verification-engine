@@ -332,3 +332,65 @@ const prohibitedResidence = countryEngine.verify(
 console.log("prohibited jurisdiction:", prohibitedResidence.case.id,
   prohibitedResidence.case.state, "-", prohibitedResidence.case.decisionReason,
   "audit chain valid:", countryEngine.audit.verifyChain());
+
+// Data retention & erasure: identity materials sit under a caller-injected
+// schedule. Inside the window an erasure request is refused by name with
+// the expiry date (the AML duty wins); a legal hold freezes even an
+// expired record; after the window and hold release, erasure zeroes the
+// PII fields and leaves only a hash tombstone, chain still verifying.
+const retentionEngine = new KycEngine(watchlist, "demo-webhook-secret", {
+  retention: {
+    version: "demo-2026-12",
+    periodsDays: {
+      identity_materials: 30,
+      screening_results: 60,
+      audit_chain: 90,
+      transaction_monitoring: 45,
+    },
+  },
+});
+const anchor = new Date(Date.UTC(2020, 0, 1));
+const dayMs = 24 * 60 * 60 * 1000;
+retentionEngine.retention.registerRecord(
+  {
+    id: "rec-id-1",
+    caseId: "case_demo",
+    recordClass: "identity_materials",
+    retentionAnchorAt: anchor,
+    pii: { fullName: "Anna Maria Eriksson", documentNumber: "L898902C3" },
+  },
+  anchor,
+);
+const refusedErasure = retentionEngine.retention.requestErasure(
+  "rec-id-1",
+  { requestedBy: "subject" },
+  new Date(anchor.getTime() + 10 * dayMs),
+);
+console.log("erasure inside window:", refusedErasure.status,
+  refusedErasure.status === "REFUSED" ? refusedErasure.reasonCode : "",
+  "retained until", refusedErasure.status === "REFUSED" ? refusedErasure.retentionExpiresAt : "");
+retentionEngine.retention.placeLegalHold(
+  "rec-id-1",
+  { reason: "regulatory inquiry demo-014", placedBy: "legal-1" },
+  new Date(anchor.getTime() + 20 * dayMs),
+);
+const heldReport = retentionEngine.retention.dispositionReport(
+  new Date(anchor.getTime() + 31 * dayMs),
+);
+console.log("disposition after expiry under hold: deletable", heldReport.deletable.length,
+  "heldExpired", heldReport.heldExpired.map((h) => `${h.recordId}:${h.nonDeletableReason}`));
+retentionEngine.retention.releaseLegalHold(
+  "rec-id-1",
+  { releasedBy: "legal-1" },
+  new Date(anchor.getTime() + 32 * dayMs),
+);
+const erased = retentionEngine.retention.requestErasure(
+  "rec-id-1",
+  { requestedBy: "subject" },
+  new Date(anchor.getTime() + 32 * dayMs),
+);
+console.log("erasure after window:", erased.status,
+  erased.status === "ERASED" ? `zeroed [${erased.erasedFieldNames.join(", ")}]` : "",
+  "tombstone", erased.status === "ERASED" ? erased.tombstone.contentHash.slice(0, 16) + "…" : "",
+  "pii now", retentionEngine.retention.getRecord("rec-id-1").pii,
+  "audit chain valid:", retentionEngine.audit.verifyChain());

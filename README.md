@@ -15,7 +15,8 @@ fingerprint linkage across identities, screening false-positive
 clearance with scoped expiring suppression, event-driven perpetual-KYC
 review triggers, country/jurisdiction risk scoring against an injected
 versioned table, risk-based CDD tiering with an enhanced-due-diligence
-evidence gate, a tamper-evident audit
+evidence gate, data-retention schedules with legal hold and
+AML-override erasure handling, a tamper-evident audit
 trail, and HMAC-signed decision webhooks.
 
 Built for identity-verification, KYC/AML, and payments-compliance
@@ -302,6 +303,38 @@ account is approved.
   of funds, source of wealth, and a senior approver satisfies the gate
   and she approves. Thresholds and checklists are caller-injected
   sample policy, not regulatory text.
+- **Data retention, legal hold & erasure** — records are registered
+  under a caller-injected, versioned per-class schedule
+  (`retention: { version, periodsDays }` over `identity_materials` /
+  `screening_results` / `audit_chain` / `transaction_monitoring`;
+  sample defaults 1825 / 1825 / 2555 / 1825 days, malformed tables —
+  unknown class, non-positive or fractional period — throw
+  fail-closed). Each record's expiry is pinned at registration
+  (anchor + period; the window is [anchor, expiry), so the exact
+  expiry instant is already deletable). `retention.dispositionReport(now)`
+  lists expired deletable records and names expired records frozen
+  by a legal hold as non-deletable (`LEGAL_HOLD_ACTIVE`, with hold id,
+  reason, and placer) instead of silently including or dropping
+  them. An erasure request (`retention.requestErasure(id,
+  { requestedBy }, now)`) inside the window is refused with the named
+  reason `AML_RETENTION_ACTIVE` plus the expiry date the subject can
+  be told — the AML retention duty overrides the erasure right while
+  the window is open — and a legal hold refuses at any date. Outside
+  the window erasure executes: every PII field is zeroed, the erased
+  field names are listed, and a SHA-256 hash tombstone (record id,
+  class, schedule version, expiry, erased field names, content hash)
+  remains, containing no PII values; a repeat request returns the
+  original tombstone. Registration, hold placement/release, refusal,
+  and erasure all enter the hash-chained audit log with field names
+  and hashes only, never PII values, and erasure appends rather than
+  rewriting history, so the chain still verifies afterwards. Worked
+  example (demo schedule `demo-2026-12`, identity materials 30 days,
+  anchored 2020-01-01): erasure on day 10 is `REFUSED
+  AML_RETENTION_ACTIVE` retained until 2020-01-31; under a legal hold
+  the day-31 disposition report shows deletable 0 and
+  `rec-id-1:LEGAL_HOLD_ACTIVE` held; after hold release on day 32
+  erasure zeroes `[documentNumber, fullName]`, leaving tombstone
+  `c8d5ebd71e10021a…` and an audit chain that still verifies.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -343,7 +376,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 279 behavior tests
+npm test        # 298 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -564,6 +597,38 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 // it back; proposals expire after 72h by default (fourEyesPolicy).
 ```
 
+Retention and erasure run against the same audit chain:
+
+```ts
+const retentionEngine = new KycEngine(wl, secret, {
+  retention: { version: "demo-2026-12", periodsDays: {
+    identity_materials: 30, screening_results: 60,
+    audit_chain: 90, transaction_monitoring: 45 } },
+});
+retentionEngine.retention.registerRecord({
+  id: "rec-id-1", caseId: "case_demo",
+  recordClass: "identity_materials",
+  retentionAnchorAt: new Date(Date.UTC(2020, 0, 1)),
+  pii: { fullName: "Anna Maria Eriksson", documentNumber: "L898902C3" },
+}, anchor);
+retentionEngine.retention.requestErasure("rec-id-1",
+  { requestedBy: "subject" }, day10);
+// { status: "REFUSED", reasonCode: "AML_RETENTION_ACTIVE",
+//   retentionExpiresAt: "2020-01-31T00:00:00.000Z", ... }
+retentionEngine.retention.placeLegalHold("rec-id-1",
+  { reason: "regulatory inquiry demo-014", placedBy: "legal-1" }, day20);
+retentionEngine.retention.dispositionReport(day31);
+// deletable: [], heldExpired: [{ recordId: "rec-id-1",
+//   nonDeletableReason: "LEGAL_HOLD_ACTIVE", legalHold: {...} }]
+retentionEngine.retention.releaseLegalHold("rec-id-1",
+  { releasedBy: "legal-1" }, day32);
+retentionEngine.retention.requestErasure("rec-id-1",
+  { requestedBy: "subject" }, day32);
+// { status: "ERASED", erasedFieldNames: ["documentNumber", "fullName"],
+//   tombstone: { contentHash: "c8d5ebd71e10021a...", ... } }
+// PII fields now "", audit chain still verifies.
+```
+
 ## Honest boundaries
 
 - The bundled watchlist is **illustrative sample data**, not a real
@@ -665,6 +730,15 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
   them, so segregation of duties is only as strong as the identity
   strings the calling system passes in. The default medium/high-band
   dual control and 72-hour proposal TTL are sample policy.
+- Data retention is an **in-memory registry over caller-registered
+  records only**: it does not reach into the case store, other
+  databases, or backups, and the engine does not copy applicant PII
+  into it. The sample periods (1825/1825/2555/1825 days) and the
+  demo schedule are illustrative policy, **not legal advice**; the
+  operator's counsel owns the real schedule and the anchor choice
+  (relationship end vs record creation). The tombstone content hash
+  is a commitment to the erased content, not anonymization — treat
+  tombstones as pseudonymous data.
 - KYB registry data (registration number, incorporation date, directors,
   shareholding table) is **caller-declared sample data**. The
   registration-number check is a format rule, not a lookup against any
@@ -674,7 +748,7 @@ engine.fourEyes.confirmDecision(caseId, "lead-2", now);
 
 ## Tests
 
-279 behavior tests cover MRZ/ID check-digit verification and tamper
+298 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -755,7 +829,14 @@ in outcome / case / audit / webhook, null verdict with no table
 configured), CDD tiering and the EDD evidence gate (exact score
 boundaries, hard-signal escalation, simplified proof-of-address
 exemption, gate parking and evidence-driven resume, four-eyes
-non-override, audit/webhook/bundle carriage), and full engine flows
+non-override, audit/webhook/bundle carriage), data retention and
+erasure (per-class schedule resolution with malformed-table
+fail-closed, exact-expiry boundary, in-window erasure refusal named
+`AML_RETENTION_ACTIVE` with expiry date, legal-hold freeze of expired
+records in the disposition report and erasure path, hold release,
+post-erasure PII zeroing with named fields, PII-free hash tombstone,
+audit chain still verifying after erasure, repeat-erasure
+idempotence, engine audit-chain integration), and full engine flows
 (approve / review / reject).
 
 MIT

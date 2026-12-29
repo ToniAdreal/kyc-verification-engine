@@ -110,6 +110,10 @@ import {
   type CddPolicyInput,
 } from "./cdd.js";
 import {
+  DataRetentionRegistry,
+  type RetentionScheduleInput,
+} from "./retention.js";
+import {
   StaleVerificationError,
   riskBandRank,
   type RefreshPolicy,
@@ -361,6 +365,12 @@ export class KycEngine {
    * case no tier is determined and no EDD gate applies.
    */
   readonly cddPolicy: CddPolicy | null;
+  /**
+   * Data-retention / legal-hold / erasure registry sharing this
+   * engine's audit chain (see retention.ts). Records are registered
+   * by the caller; the engine does not copy applicant PII into it.
+   */
+  readonly retention: DataRetentionRegistry;
   private readonly adverseMediaThreshold: number;
   private decisionVersions = new Map<string, number>();
   private refreshedCaseCount = 0;
@@ -403,6 +413,12 @@ export class KycEngine {
        * for no CDD tiering / EDD gate (backward compat).
        */
       cddPolicy?: CddPolicyInput;
+      /**
+       * Caller-injected data-retention schedule (version + per-class
+       * periods); partial merges over sample defaults, malformed
+       * schedules throw at construction (fail-closed).
+       */
+      retention?: RetentionScheduleInput;
     } = {},
   ) {
     this.proofOfAddressPolicy = resolveProofOfAddressPolicy(opts.proofOfAddressPolicy);
@@ -426,6 +442,10 @@ export class KycEngine {
       ? resolveCountryRiskTable(opts.countryRisk)
       : null;
     this.cddPolicy = opts.cddPolicy ? resolveCddPolicy(opts.cddPolicy) : null;
+    this.retention = new DataRetentionRegistry({
+      schedule: opts.retention,
+      audit: this.audit,
+    });
   }
 
   /**
