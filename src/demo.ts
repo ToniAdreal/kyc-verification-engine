@@ -1,4 +1,4 @@
-import { KycEngine, Watchlist, SAMPLE_WATCHLIST, verifyEvidenceBundle } from "./index.js";
+import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle } from "./index.js";
 
 const watchlist = new Watchlist();
 watchlist.load(SAMPLE_WATCHLIST, "sample-v1");
@@ -469,3 +469,40 @@ const decidedNotice = adverseEngine.adverseActions.decideAppeal(
 console.log("appeal decided:", decidedNotice.status,
   "case state:", adverseEngine.cases.get(adverseOutcome.case.id).state,
   "audit chain valid:", adverseEngine.audit.verifyChain());
+
+// Step-up verification: a medium-band case (name mismatch + expiring
+// document) gets a bounded document_recheck challenge instead of only
+// waiting in the manual-review queue. The verifier is caller-injected;
+// here it accepts one demo answer. A pass removes the target points
+// and resumes manual review — it never auto-approves.
+const stepUpCase = adverseEngine.cases.create("Step Up Demo", now);
+adverseEngine.cases.transition(stepUpCase.id, "DOCUMENT_CHECK", { now });
+adverseEngine.cases.transition(stepUpCase.id, "SCREENING", { now });
+adverseEngine.cases.recordRisk(stepUpCase.id, {
+  score: 50,
+  band: "medium",
+  reasons: [
+    { code: "NAME_MISMATCH", points: 25 },
+    { code: "DOC_EXPIRING_SOON", points: 10 },
+    { code: "COUNTRY_RISK_ELEVATED", points: 15 },
+  ],
+}, now);
+adverseEngine.cases.transition(stepUpCase.id, "MANUAL_REVIEW", { reason: "medium_band", now });
+const stepUp = new StepUpRegistry({
+  cases: adverseEngine.cases,
+  audit: adverseEngine.audit,
+  adverseActions: adverseEngine.adverseActions,
+  verifier: ({ answer }) => answer === "demo-document-recheck-ok",
+});
+const challenge = stepUp.startChallenge(stepUpCase.id, now);
+console.log("step-up challenge:", challenge.id, challenge.type,
+  "targets", challenge.targetReasonCodes, "maxAttempts", challenge.maxAttempts);
+const stepUpWrong = stepUp.submitAnswer(challenge.id, "wrong", now);
+console.log("step-up wrong answer:", stepUpWrong.outcome,
+  "attempts remaining", stepUpWrong.attemptsRemaining);
+const stepUpResult = stepUp.submitAnswer(challenge.id, "demo-document-recheck-ok", now);
+console.log("step-up passed:", stepUpResult.outcome,
+  "score", challenge.issuedScore, "->", stepUpResult.adjustedRisk?.score,
+  stepUpResult.adjustedRisk?.band,
+  "case state", adverseEngine.cases.get(stepUpCase.id).state,
+  "answer in audit:", JSON.stringify(adverseEngine.audit.all).includes("demo-document-recheck-ok"));

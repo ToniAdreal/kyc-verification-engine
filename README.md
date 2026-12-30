@@ -405,6 +405,27 @@ account is approved.
   leaves the case in `MANUAL_REVIEW` with the audit chain valid.
   Templates, headlines, and window length are caller sample policy,
   not regulator-prescribed wording.
+- **Step-up verification orchestration** — a medium-band case no longer
+  has only the manual-review queue: `StepUpRegistry` issues a bounded
+  self-service challenge selected by the contributing signals
+  (document/identity-data defects → `document_recheck`,
+  possible-duplicate-person → `liveness_recheck`, shared-device /
+  velocity → `otp_channel`; priority document > liveness > otp).
+  Low band needs no challenge and high band is never talked down by
+  one; a medium case with only non-remediable signals (screening,
+  adverse media, country risk) gets none (`STEP_UP_NOT_REQUIRED`) and
+  stays with a reviewer. The answer check is a caller-injected
+  verifier callback — this repo does no biometrics and sends no
+  codes. Attempts are capped (default 3; a verifier exception counts
+  as a failed attempt) and the window is `[issuedAt, expiresAt)`, so
+  submitting exactly at expiry is already `STEP_UP_EXPIRED`.
+  Exhaustion (`STEP_UP_EXHAUSTED`) and expiry route the case to
+  `MANUAL_REVIEW` and issue the `step_up_failed` adverse-action
+  notice from the target reason codes. A pass removes the target
+  codes' points, recomputes score/band, and resumes manual review —
+  it never auto-approves. Challenge events enter the hash audit
+  chain; the submitted answer, verifier detail, and verifier error
+  messages never do.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -446,7 +467,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 298 behavior tests
+npm test        # 348 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -765,8 +786,36 @@ Unknown-label cases never enter a rate denominator, empty PSI bins are
 floored at 0.01% so drift stays finite, and `weightSensitivity` counts
 decision-band migrations under a single-weight perturbation.
 
+Step-up verification gives a medium-band case a bounded self-service
+path before a reviewer decides:
+
+```ts
+import { StepUpRegistry } from "kyc-verification-engine";
+
+const stepUp = new StepUpRegistry({
+  cases: engine.cases,
+  audit: engine.audit,
+  adverseActions: engine.adverseActions,
+  // Caller-supplied check: document re-read, liveness SDK verdict,
+  // or OTP comparison. The answer is never stored or audited.
+  verifier: ({ type, answer }) => checkWithProvider(type, answer),
+});
+const challenge = stepUp.startChallenge(caseId, now);
+// medium band + NAME_MISMATCH -> { type: "document_recheck",
+//   targetReasonCodes: ["NAME_MISMATCH"], maxAttempts: 3, expiresAt }
+const result = stepUp.submitAnswer(challenge.id, customerAnswer, later);
+// pass -> target points removed, band recomputed, case resumes in
+// MANUAL_REVIEW (never auto-approved)
+// exhausted/expired -> MANUAL_REVIEW + step_up_failed notice issued
+```
+
 ## Honest boundaries
 
+- Step-up challenge mapping, attempt limits, and TTL are **caller
+  sample policy**, and the verifier is caller-supplied: this repo
+  performs no biometrics, sends no SMS/email codes, and re-reads no
+  documents. A step-up is exactly as strong as the verifier wired
+  behind it.
 - Model validation runs on **caller-supplied labels**; this repo ships
   no real fraud outcomes. PSI band cut-offs (0.1 / 0.25) are the common
   industry rule of thumb, not a regulatory requirement.
@@ -902,7 +951,7 @@ decision-band migrations under a single-weight perturbation.
 
 ## Tests
 
-326 behavior tests cover MRZ/ID check-digit verification and tamper
+348 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -1004,7 +1053,17 @@ rendering / audit, approve refused by name, exact appeal-deadline
 boundary, APPEAL_OPEN freezing automatic closure, uphold/overturn
 case write-back with validity preserved, seal recomputation and
 byte-identical reissue, customer text absent from the SAR bundle,
-malformed policy/input fail-closed), and full engine flows
+malformed policy/input fail-closed), step-up verification
+orchestration (signal-family challenge selection with priority,
+low/high/non-remediable refusal by name, one-open-challenge rule,
+attempt exhaustion named `STEP_UP_EXHAUSTED` routing to manual
+review with the `step_up_failed` notice composed from target codes,
+pass on the last attempt, exact-expiry boundary and sweep,
+verifier-exception fail-closed with answer/error absent from audit,
+pass write-back removing target points and resuming review without
+auto-approval, report pass rate), risk-model validation
+(backtest label exclusion, threshold simulation deltas, PSI drift
+with empty-bin smoothing, weight sensitivity), and full engine flows
 (approve / review / reject).
 
 MIT

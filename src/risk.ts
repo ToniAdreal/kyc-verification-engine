@@ -103,6 +103,11 @@ export interface RiskSignals {
   }[];
 }
 
+/** Band thresholds shared by scoring and step-up write-back. */
+export function riskBandForScore(score: number): RiskBand {
+  return score >= 60 ? "high" : score >= 30 ? "medium" : "low";
+}
+
 export interface RiskAssessment {
   score: number;
   band: RiskBand;
@@ -161,7 +166,7 @@ export function assessRisk(signals: RiskSignals): RiskAssessment {
   for (const s of signals.countryRiskSignals ?? []) add(s.code, s.points);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
-  const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";
+  const band: RiskBand = riskBandForScore(score);
   return { score, band, reasons };
 }
 
@@ -208,6 +213,6 @@ export function assessKybRisk(signals: KybRiskSignals): RiskAssessment {
   if (signals.noUboIdentified) add("NO_UBO_IDENTIFIED", KYB_RISK_WEIGHTS.noUboIdentified);
 
   const score = reasons.reduce((s, r) => s + r.points, 0);
-  const band: RiskBand = score >= 60 ? "high" : score >= 30 ? "medium" : "low";
+  const band: RiskBand = riskBandForScore(score);
   return { score, band, reasons };
 }
