@@ -426,6 +426,24 @@ account is approved.
   it never auto-approves. Challenge events enter the hash audit
   chain; the submitted answer, verifier detail, and verifier error
   messages never do.
+- **Customer-exit orchestration** — `CustomerExitRegistry` runs the
+  orderly way out: named reasons (`risk_appetite_breach`,
+  `sanctions_hit`, `fraud_confirmed`, `voluntary`), four-eyes
+  approval for every involuntary exit (self-approval refused), and a
+  sanctions hit freezing the account immediately — a policy that
+  gives it a grace period is refused at construction. Other reasons
+  carry graded notice periods (sample: 30 / 7 / 0 days) with named
+  restrictions while notice runs (`outbound_only`, no new products
+  or credit), and closure before the notice ends is
+  `EXIT_NOTICE_ACTIVE` (the exact expiry instant is closable).
+  Closure guards name every blocker — open cases, funds in transit,
+  open disputes — as `EXIT_BLOCKED` and change nothing, so an
+  account is never silently closed over unresolved obligations.
+  Closure starts the AML retention clock: erasure inside the window
+  is refused as `AML_RETENTION_ACTIVE` with the lift date, and at
+  expiry the customer enters the erasure queue. Notice exits can be
+  cancelled; a sanctions freeze cannot. Audit payloads carry a
+  hashed customer key, reasons, and blocker names only.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -467,7 +485,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 348 behavior tests
+npm test        # 359 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -809,8 +827,35 @@ const result = stepUp.submitAnswer(challenge.id, customerAnswer, later);
 // exhausted/expired -> MANUAL_REVIEW + step_up_failed notice issued
 ```
 
+Customer exit closes the loop when the relationship itself must end:
+
+```ts
+import { CustomerExitRegistry } from "kyc-verification-engine";
+
+const exits = new CustomerExitRegistry({ audit: engine.audit });
+exits.initiateExit({
+  customerId, reason: "risk_appetite_breach",
+  proposedBy: "analyst-a", approvedBy: "manager-b", at: now,
+});
+// -> { status: "notice", noticeEndsAt: now + 30d,
+//      restrictions: ["no_new_products", "no_new_credit", "outbound_only"] }
+exits.closeExit(customerId, { openCases: 1, fundsInTransitMinor: 500, at: later });
+// -> { status: "blocked", code: "EXIT_BLOCKED",
+//      blockers: ["open_cases", "funds_in_transit"] }  (nothing closed)
+exits.closeExit(customerId, { at: later });
+// -> { status: "closed", exit: { retentionUntil: later + 1825d, ... } }
+exits.requestErasure(customerId, later);
+// -> { status: "refused", code: "AML_RETENTION_ACTIVE", retentionUntil }
+```
+
 ## Honest boundaries
 
+- Customer-exit notice periods, restrictions, and retention length are
+  **caller sample policy**, not regulatory text, and the registry
+  closes no real account: it records and guards the decision so the
+  operator's account system acts only on a closure that passed every
+  guard. Guard counts (open cases, funds in transit, disputes) are
+  caller-supplied snapshots.
 - Step-up challenge mapping, attempt limits, and TTL are **caller
   sample policy**, and the verifier is caller-supplied: this repo
   performs no biometrics, sends no SMS/email codes, and re-reads no
@@ -1061,7 +1106,12 @@ review with the `step_up_failed` notice composed from target codes,
 pass on the last attempt, exact-expiry boundary and sweep,
 verifier-exception fail-closed with answer/error absent from audit,
 pass write-back removing target points and resuming review without
-auto-approval, report pass rate), risk-model validation
+auto-approval, report pass rate), customer-exit orchestration (sanctions immediate freeze and
+zero-grace policy refusal, four-eyes/self-approval refusal, exact
+notice-expiry boundary, EXIT_BLOCKED naming open cases / funds in
+transit / disputes with retry-after-clearing, erasure refused inside
+retention and queued at exact expiry, sweep idempotence, frozen
+non-cancellable, audit chain without customer identifiers), risk-model validation
 (backtest label exclusion, threshold simulation deltas, PSI drift
 with empty-bin smoothing, weight sensitivity), and full engine flows
 (approve / review / reject).

@@ -27,3 +27,4 @@ export * from "./adverse-action.js";
 export * from "./engine.js";
 export * from "./model-validation.js";
 export * from "./step-up.js";
+export * from "./customer-exit.js";
