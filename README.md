@@ -444,6 +444,24 @@ account is approved.
   expiry the customer enters the erasure queue. Notice exits can be
   cancelled; a sanctions freeze cannot. Audit payloads carry a
   hashed customer key, reasons, and blocker names only.
+- **Portfolio concentration limits** — `PortfolioConcentration` adds
+  the book-level risk-appetite layer single-case scoring cannot see:
+  segment caps per country, industry, and risk band, each declared
+  as exactly one of a case count or a share of the book in basis
+  points (malformed or duplicate declarations fail closed).
+  `check` recomputes every segment a candidate falls into before
+  approval and reports projected occupancy and headroom; landing
+  exactly on a cap is allowed, exceeding it refuses admission by
+  name (`CONCENTRATION_LIMIT`) with every breached segment and the
+  tightest contributor identified, and the refused approval
+  occupies nothing. Share comparisons are integer
+  cross-multiplication, so exact-boundary shares never flip on
+  float rounding. `report` gives per-segment utilization, warning
+  status near the cap, recent-approval trend, and back-book review
+  sampling suggestions for warning/breached segments. Limit
+  changes are audited and never retroactively remove members;
+  withdrawals (customer exits) free headroom. Candidates carry
+  segment attributes only, never a customer identifier.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -485,7 +503,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 359 behavior tests
+npm test        # 370 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -848,8 +866,40 @@ exits.requestErasure(customerId, later);
 // -> { status: "refused", code: "AML_RETENTION_ACTIVE", retentionUntil }
 ```
 
+Portfolio concentration caps gate approvals at the book level:
+
+```ts
+import { PortfolioConcentration } from "kyc-verification-engine";
+
+const book = new PortfolioConcentration({
+  limits: [
+    { dimension: "country", key: "NG", maxShareBps: 2000 },
+    { dimension: "risk_band", key: "high", maxCount: 50 },
+  ],
+  seed: existingBook, // imported without cap checks
+  audit: engine.audit,
+});
+book.check({ country: "NG", industry: "fintech", riskBand: "high" });
+// -> { allowed, segments: [{ dimension, key, projectedCount,
+//      projectedShareBps, headroom, utilization, breached }],
+//      tightest, totalMembers }   (pure: records nothing)
+book.admit({ country: "NG", industry: "fintech", riskBand: "high" }, now);
+// -> { status: "admitted" } or, past a cap,
+//    { status: "refused", code: "CONCENTRATION_LIMIT",
+//      breaches, tightest }       (exactly at a cap still admits)
+book.report(now, 30);
+// -> per-segment occupancy / utilization / warning status /
+//    recent-approval trend + review-sampling suggestions
+```
+
 ## Honest boundaries
 
+- Concentration caps, the warning threshold, and the review-sampling
+  fraction are **caller-declared sample policy**, not regulatory
+  concentration requirements. The ledger counts segment attributes
+  the caller supplies in-process; it verifies no customer's country,
+  industry, or risk band itself, and an imported seed book is taken
+  as given.
 - Customer-exit notice periods, restrictions, and retention length are
   **caller sample policy**, not regulatory text, and the registry
   closes no real account: it records and guards the decision so the
@@ -996,7 +1046,7 @@ exits.requestErasure(customerId, later);
 
 ## Tests
 
-348 behavior tests cover MRZ/ID check-digit verification and tamper
+370 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -1111,7 +1161,12 @@ zero-grace policy refusal, four-eyes/self-approval refusal, exact
 notice-expiry boundary, EXIT_BLOCKED naming open cases / funds in
 transit / disputes with retry-after-clearing, erasure refused inside
 retention and queued at exact expiry, sweep idempotence, frozen
-non-cancellable, audit chain without customer identifiers), risk-model validation
+non-cancellable, audit chain without customer identifiers), portfolio
+concentration limits (count and share caps with exact-boundary
+admission, pure check with hand-computed headroom, tightest-segment
+naming, malformed-declaration fail-closed, warning/trend/sampling
+report, non-retroactive limit tightening, withdrawal freeing
+headroom), risk-model validation
 (backtest label exclusion, threshold simulation deltas, PSI drift
 with empty-bin smoothing, weight sensitivity), and full engine flows
 (approve / review / reject).
