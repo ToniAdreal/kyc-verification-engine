@@ -740,7 +740,36 @@ engine.adverseActions.decideAppeal(notice.id,
 // case -> MANUAL_REVIEW for a fresh decision (never auto-approved)
 ```
 
+Risk-model validation replays labelled history before any weight or
+threshold change ships:
+
+```ts
+import { backtestScorecard, simulateThresholds, populationStabilityIndex }
+  from "kyc-verification-engine";
+
+const history = [
+  { id: "h1", signals: {/* snapshot at decision time */}, label: "confirmed_fraud" },
+  { id: "h2", signals: {/* ... */}, label: "legitimate" },
+  { id: "h3", signals: {/* ... */}, label: "unknown" }, // excluded, counted by name
+];
+backtestScorecard(history);
+// { labelledCases, excludedUnknown, bands: { approve/review/reject },
+//   falseApproveRate, falseRejectRate, reviewRate, captureRate }
+simulateThresholds(history, { reviewAt: 20, rejectAt: 50 });
+// current vs candidate side by side, with signed deltas
+populationStabilityIndex(baselineScores, currentScores);
+// { psi, band: "stable" | "moderate" | "significant", bins: [...] }
+```
+
+Unknown-label cases never enter a rate denominator, empty PSI bins are
+floored at 0.01% so drift stays finite, and `weightSensitivity` counts
+decision-band migrations under a single-weight perturbation.
+
 ## Honest boundaries
+
+- Model validation runs on **caller-supplied labels**; this repo ships
+  no real fraud outcomes. PSI band cut-offs (0.1 / 0.25) are the common
+  industry rule of thumb, not a regulatory requirement.
 
 - The bundled watchlist is **illustrative sample data**, not a real
   sanctions or PEP list. Production screening requires a licensed list feed

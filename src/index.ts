@@ -25,3 +25,4 @@ export * from "./retention.js";
 export * from "./consent.js";
 export * from "./adverse-action.js";
 export * from "./engine.js";
+export * from "./model-validation.js";
