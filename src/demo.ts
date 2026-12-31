@@ -1,4 +1,4 @@
-import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle, PepAssociateGraph } from "./index.js";
+import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle, PepAssociateGraph, TaxResidencyRegistry } from "./index.js";
 
 const watchlist = new Watchlist();
 watchlist.load(SAMPLE_WATCHLIST, "sample-v1");
@@ -531,3 +531,37 @@ console.log("pep associate:", pepGraph.assess("associate-1", { now }).diligence)
 const pepScreening = pepGraph.screenAll(watchlist, { now });
 console.log("pep screenAll:", pepScreening.screenedCount, "screened, hits on",
   pepScreening.hitPersonIds);
+
+// FATCA/CRS tax-residency self-certification: a US birthplace indicium
+// against a DE/GB declaration is a named conflict routed to cure, and
+// the conflicted jurisdiction stays reportable until cured.
+const taxRegistry = new TaxResidencyRegistry({
+  policy: { homeJurisdiction: "DE" },
+  audit: engine.audit,
+});
+const taxAssessment = taxRegistry.submitSelfCertification({
+  personId: "demo-person-1",
+  formVersion: "crs-self-cert-v3",
+  signedAt: now,
+  residencies: [
+    { jurisdiction: "DE", tin: "12345678901" },
+    { jurisdiction: "GB", noTinReason: "tin_not_required_to_disclose" },
+  ],
+  indicia: [
+    { type: "residence_address", jurisdiction: "DE" },
+    { type: "birthplace", jurisdiction: "US" },
+  ],
+}, now);
+console.log("tax self-cert:", taxAssessment.status,
+  "conflicts", taxAssessment.conflicts.map((c) => `${c.jurisdiction}:${c.indiciaTypes.join("+")}`),
+  "reportable", taxAssessment.reportableJurisdictions,
+  "cure due", taxAssessment.cureDueAt);
+const taxCured = taxRegistry.cureConflict("demo-person-1", {
+  jurisdiction: "US",
+  method: "documentary_evidence",
+  reviewer: "rev-demo",
+  reason: "certificate of loss of nationality on file",
+}, now);
+console.log("tax cured:", taxCured.status,
+  "reportable", taxCured.reportableJurisdictions,
+  "audit chain valid:", engine.audit.verifyChain());

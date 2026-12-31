@@ -477,6 +477,30 @@ account is approved.
   downgrade automatically — a named reviewer must clear the
   downgrade, with the expiry rendered as a targeted perpetual-KYC
   review event.
+- **FATCA/CRS tax-residency self-certification** — `TaxResidencyRegistry`
+  records a signed, versioned declaration of every claimed tax-residency
+  jurisdiction, each with a TIN or a named no-TIN reason code (never
+  neither, never both; `unable_to_obtain_tin` needs an explanation).
+  Caller-supplied account indicia (residence/mailing address, phone
+  jurisdiction, birthplace, standing instruction, power of attorney,
+  hold-mail/care-of) are checked against the declaration: an indicium
+  pointing at an undeclared jurisdiction is a named
+  `TAX_INDICIA_CONFLICT` that routes the record to `cure_required`
+  with a cure deadline (overdue at the due instant) instead of being
+  silently accepted or silently added. Cure is explicit — documentary
+  evidence or a reasonable explanation by a named reviewer, or a fresh
+  self-certification declaring the jurisdiction; curing a jurisdiction
+  with no open conflict is refused. Reportable jurisdictions are
+  recomputed from declared plus uncured-conflict jurisdictions, minus
+  the operator's home jurisdiction, intersected with a configured
+  reportable list, so a conflicted jurisdiction stays reportable until
+  cured. A change in circumstances flips the record to
+  `recertification_required` until a new declaration supersedes the old
+  one. TIN values never enter the audit chain; with a retention
+  registry wired in, erasure inside the AML window is refused
+  (`AML_RETENTION_ACTIVE`) and executed only after it; with a consent
+  registry wired in, submission requires the `identity_verification`
+  purpose, fail-closed.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -935,7 +959,53 @@ graph.screenAll(watchlist, { now });
 // graph.clearDowngradeReview(personId, { reviewer, reason, now }).
 ```
 
+
+Tax-residency self-certification checks the declaration against
+account indicia and routes conflicts to cure:
+
+```ts
+import { TaxResidencyRegistry } from "kyc-verification-engine";
+
+const tax = new TaxResidencyRegistry({
+  policy: { homeJurisdiction: "DE" },
+  audit: engine.audit,
+});
+tax.submitSelfCertification({
+  personId: "person-1",
+  formVersion: "crs-self-cert-v3",
+  signedAt: now,
+  residencies: [
+    { jurisdiction: "DE", tin: "12345678901" },
+    { jurisdiction: "GB", noTinReason: "tin_not_required_to_disclose" },
+  ],
+  indicia: [
+    { type: "residence_address", jurisdiction: "DE" },
+    { type: "birthplace", jurisdiction: "US" },
+  ],
+}, now);
+// -> { status: "cure_required",
+//      conflicts: [{ code: "TAX_INDICIA_CONFLICT", jurisdiction: "US",
+//                    indiciaTypes: ["birthplace"] }],
+//      reportableJurisdictions: ["GB", "US"], cureDueAt: ... }
+tax.cureConflict("person-1", {
+  jurisdiction: "US",
+  method: "documentary_evidence",
+  reviewer: "rev-7",
+  reason: "certificate of loss of nationality on file",
+}, now);
+// -> { status: "certified", reportableJurisdictions: ["GB"], ... }
+// A later change in circumstances flips the record to
+// recertification_required until a fresh declaration supersedes it.
+```
+
 ## Honest boundaries
+
+- TIN format validation is a **sample shape rule**, not any
+  jurisdiction's official TIN algorithm, and the no-TIN reason codes
+  are sample labels, not CRS/FATCA form text. Indicia jurisdictions
+  are caller-supplied (no dialing-code mapping, no address reading),
+  and nothing is filed with any tax authority — "reportable" is a
+  computed list for the operator's own reporting pipeline.
 
 - Who counts as a PEP, which relationships count, the strength
   grades, and the cooling-off length are **caller-declared sample
@@ -1222,7 +1292,15 @@ with empty-bin smoothing, weight sensitivity), PEP family and close associates
 threshold gating vs monitoring below it, weakest-link multi-hop
 strength with cycle-safe rerouting, screen-all chain naming,
 cooling-off exact-expiry downgrade review with named clearance and
-second-link retention, malformed-declaration fail-closed), and full engine flows
+second-link retention, malformed-declaration fail-closed), FATCA/CRS
+tax-residency self-certification (multi-jurisdiction declaration with
+no-TIN reasons, indicia conflicts named `TAX_INDICIA_CONFLICT` routing
+to cure with uncured jurisdictions staying reportable, reviewer cure
+and no-open-conflict refusal, cure-deadline exact boundary,
+change-in-circumstances recertification and supersession, reportable
+home-exclusion/reportable-list hand computation, malformed-declaration
+fail-closed, audit without TIN values, AML-retention erasure refusal
+and post-window erasure, consent gate), and full engine flows
 (approve / review / reject).
 
 MIT
