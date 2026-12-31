@@ -1,4 +1,4 @@
-import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle } from "./index.js";
+import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle, PepAssociateGraph } from "./index.js";
 
 const watchlist = new Watchlist();
 watchlist.load(SAMPLE_WATCHLIST, "sample-v1");
@@ -506,3 +506,28 @@ console.log("step-up passed:", stepUpResult.outcome,
   stepUpResult.adjustedRisk?.band,
   "case state", adverseEngine.cases.get(stepUpCase.id).state,
   "answer in audit:", JSON.stringify(adverseEngine.audit.all).includes("demo-document-recheck-ok"));
+
+// PEP family and close associates: the spouse inherits EDD through
+// the declared relationship graph, the business associate is
+// monitoring-flagged, and screenAll names the chain behind a hit.
+const pepGraph = new PepAssociateGraph({
+  persons: [
+    { id: "pep-1", name: "Maria Garcia Lopez", isPep: true, pepRole: "minister" },
+    { id: "spouse-1", name: "Jorge Garcia" },
+    { id: "associate-1", name: "Pavel Orlov" },
+  ],
+  relationships: [
+    { fromId: "pep-1", toId: "spouse-1", type: "spouse" },
+    { fromId: "pep-1", toId: "associate-1", type: "business_associate" },
+  ],
+  audit: engine.audit,
+});
+const spouseAssessment = pepGraph.assess("spouse-1", { now });
+console.log("pep spouse:", spouseAssessment.diligence,
+  "strength", spouseAssessment.associationStrength,
+  "approval blocked without EDD evidence:", spouseAssessment.approvalBlocked,
+  "reasons", spouseAssessment.reasonCodes);
+console.log("pep associate:", pepGraph.assess("associate-1", { now }).diligence);
+const pepScreening = pepGraph.screenAll(watchlist, { now });
+console.log("pep screenAll:", pepScreening.screenedCount, "screened, hits on",
+  pepScreening.hitPersonIds);

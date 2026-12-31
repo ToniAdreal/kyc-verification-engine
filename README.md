@@ -462,6 +462,21 @@ account is approved.
   changes are audited and never retroactively remove members;
   withdrawals (customer exits) free headroom. Candidates carry
   segment attributes only, never a customer identifier.
+- **PEP family and close associates** — `PepAssociateGraph` propagates
+  diligence through a declared relationship graph instead of screening
+  the PEP alone: named relation types (spouse / child / parent /
+  sibling / household member / close and business associates) traverse
+  both ways with cycle-safe, weakest-link path strength, and malformed
+  declarations fail closed. Strength at or above the policy threshold
+  (exactly at it included) inherits the PEP-associated flag and the
+  CDD enhanced-due-diligence evidence gate; weaker links are flagged
+  for enhanced monitoring with their own review cadence.
+  `screenAll` watchlist-screens every declared person and names the
+  relationship chain behind each hit. Leaving office starts a
+  cooling-off period that keeps EDD, and expiry still does not
+  downgrade automatically — a named reviewer must clear the
+  downgrade, with the expiry rendered as a targeted perpetual-KYC
+  review event.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -503,7 +518,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 370 behavior tests
+npm test        # 381 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -892,7 +907,41 @@ book.report(now, 30);
 //    recent-approval trend + review-sampling suggestions
 ```
 
+PEP family and close associates inherit diligence through the graph:
+
+```ts
+import { PepAssociateGraph } from "kyc-verification-engine";
+
+const graph = new PepAssociateGraph({
+  persons: [
+    { id: "pep-1", name: "Maria Garcia Lopez", isPep: true, pepRole: "minister" },
+    { id: "spouse-1", name: "Jorge Garcia" },
+    { id: "associate-1", name: "Pavel Orlov" },
+  ],
+  relationships: [
+    { fromId: "pep-1", toId: "spouse-1", type: "spouse" },
+    { fromId: "pep-1", toId: "associate-1", type: "business_associate" },
+  ],
+  audit: engine.audit,
+});
+graph.assess("spouse-1", { now });
+// -> { diligence: "edd", associationStrength: 100, eddRequired: true,
+//      reasonCodes: ["PEP_FAMILY_EDD"], approvalBlocked: true, ... }
+graph.assess("associate-1", { now }).diligence; // "enhanced_monitoring"
+graph.screenAll(watchlist, { now });
+// -> every declared person screened; each hit names its PEP chain
+// After the PEP leaves office: cooling-off keeps EDD, and expiry
+// flips to downgrade_review_required until a named reviewer calls
+// graph.clearDowngradeReview(personId, { reviewer, reason, now }).
+```
+
 ## Honest boundaries
+
+- Who counts as a PEP, which relationships count, the strength
+  grades, and the cooling-off length are **caller-declared sample
+  policy**, not any jurisdiction's PEP definition. Relationships are
+  taken as declared — the graph verifies no family or business tie
+  itself — and screening runs over the caller's watchlist.
 
 - Concentration caps, the warning threshold, and the review-sampling
   fraction are **caller-declared sample policy**, not regulatory
@@ -1046,7 +1095,7 @@ book.report(now, 30);
 
 ## Tests
 
-370 behavior tests cover MRZ/ID check-digit verification and tamper
+381 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -1168,7 +1217,12 @@ naming, malformed-declaration fail-closed, warning/trend/sampling
 report, non-retroactive limit tightening, withdrawal freeing
 headroom), risk-model validation
 (backtest label exclusion, threshold simulation deltas, PSI drift
-with empty-bin smoothing, weight sensitivity), and full engine flows
+with empty-bin smoothing, weight sensitivity), PEP family and close associates
+(spouse/child EDD inheritance with the evidence gate, exactly-at-
+threshold gating vs monitoring below it, weakest-link multi-hop
+strength with cycle-safe rerouting, screen-all chain naming,
+cooling-off exact-expiry downgrade review with named clearance and
+second-link retention, malformed-declaration fail-closed), and full engine flows
 (approve / review / reject).
 
 MIT
