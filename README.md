@@ -501,6 +501,26 @@ account is approved.
   (`AML_RETENTION_ACTIVE`) and executed only after it; with a consent
   registry wired in, submission requires the `identity_verification`
   purpose, fail-closed.
+- **FATF Travel Rule gating with wallet screening** — `TravelRuleRegistry`
+  gates virtual-asset transfers: at or above the threshold (USD 1,000 by
+  default, exact boundary included) originator name + account + one of
+  address / date of birth / ID number and beneficiary name + account are
+  required, with every missing field named and the transfer
+  `hold_for_info` instead of silently allowed. Counterparty wallets are
+  screened at any amount against caller-supplied blocked addresses and
+  exposure signals (sanctioned / mixer / darknet / ransomware / stolen
+  funds / high-risk exchange / gambling, base weight halved per hop):
+  direct sanctioned exposure or a blocked address is `reject`, indirect
+  sanctioned exposure within the configured hop distance or a high risk
+  score is `hold_for_review`. Sunrise counterparties (VASP not capable,
+  in a sunrise jurisdiction, or unregistered) are held for review with
+  named reasons rather than rejected, unknown counterparty types above
+  the threshold are held for info, and unhosted wallets above the
+  threshold need a current ownership proof — a single-use challenge
+  checked by a caller-injected signature verifier, with exact-expiry,
+  attempt caps, and a lapsing validity window. Re-assessing a transfer
+  id on the same facts returns the stored decision; different facts fail
+  closed. Decisions audit by hashed wallet only, never party names.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -998,7 +1018,48 @@ tax.cureConflict("person-1", {
 // recertification_required until a fresh declaration supersedes it.
 ```
 
+Travel Rule gating screens the counterparty wallet and names what is
+missing or held:
+
+```ts
+import { TravelRuleRegistry } from "kyc-verification-engine";
+
+const travelRule = new TravelRuleRegistry({
+  policy: { sunriseJurisdictions: ["KY"] },
+  vasps: [{ id: "vasp-de", jurisdiction: "DE", travelRuleCapable: true }],
+  blockedAddresses: ["0xBlocked..."],
+  audit: engine.audit,
+});
+travelRule.assessTransfer({
+  transferId: "tx-1",
+  customerId: "customer-1",
+  direction: "outbound",
+  amount: 2500,
+  currency: "USD",
+  asset: "USDC",
+  counterparty: { type: "vasp", walletAddress: "0xWallet", vaspId: "vasp-de" },
+  originator: { name: "Anna Example", accountId: "acct-100", dateOfBirth: "1990-01-01" },
+  beneficiary: { name: "Ben Example", accountId: "acct-200" },
+  exposure: [{ category: "sanctioned", hops: 2 }],
+}, now);
+// -> { decision: "hold_for_review", travelRuleApplies: true,
+//      walletRiskScore: 25,
+//      reasonCodes: ["INDIRECT_SANCTIONED_EXPOSURE"], ... }
+// Unhosted wallets above the threshold first prove ownership:
+// const challenge = travelRule.issueOwnershipChallenge(customerId, wallet, now);
+// travelRule.verifyOwnership(challenge.challengeId, signature, now);
+```
+
 ## Honest boundaries
+
+- Travel Rule blocked addresses, exposure signals, VASP capability, and
+  sunrise jurisdictions are **caller-supplied sample data** — no
+  sanctions list, chain-analytics feed, or VASP directory is bundled,
+  nothing is transmitted to a counterparty VASP, and amounts compare in
+  the policy currency only (other currencies fail closed rather than
+  inventing an FX rate). Address matching is case-insensitive sample
+  matching, not chain address validation, and unhosted ownership proofs
+  are checked by a caller-injected verifier, not bundled cryptography.
 
 - TIN format validation is a **sample shape rule**, not any
   jurisdiction's official TIN algorithm, and the no-TIN reason codes
@@ -1300,7 +1361,13 @@ and no-open-conflict refusal, cure-deadline exact boundary,
 change-in-circumstances recertification and supersession, reportable
 home-exclusion/reportable-list hand computation, malformed-declaration
 fail-closed, audit without TIN values, AML-retention erasure refusal
-and post-window erasure, consent gate), and full engine flows
+and post-window erasure, consent gate), FATF Travel Rule gating with
+wallet screening (exact-threshold trigger, named missing fields,
+blocked/direct-sanctioned rejection at any amount, indirect exposure
+hop distance and score decay, sunrise/incapable/unknown counterparty
+holds, unhosted ownership challenge expiry/attempts/validity lapse,
+transfer-id idempotency and changed-facts refusal, currency fail-closed,
+audit without party names or raw addresses), and full engine flows
 (approve / review / reject).
 
 MIT

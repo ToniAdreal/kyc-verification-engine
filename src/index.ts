@@ -31,3 +31,4 @@ export * from "./customer-exit.js";
 export * from "./concentration.js";
 export * from "./pep-associates.js";
 export * from "./tax-residency.js";
+export * from "./travel-rule.js";

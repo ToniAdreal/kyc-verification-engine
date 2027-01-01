@@ -1,4 +1,4 @@
-import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle, PepAssociateGraph, TaxResidencyRegistry } from "./index.js";
+import { KycEngine, Watchlist, SAMPLE_WATCHLIST, StepUpRegistry, verifyEvidenceBundle, PepAssociateGraph, TaxResidencyRegistry, TravelRuleRegistry } from "./index.js";
 
 const watchlist = new Watchlist();
 watchlist.load(SAMPLE_WATCHLIST, "sample-v1");
@@ -564,4 +564,36 @@ const taxCured = taxRegistry.cureConflict("demo-person-1", {
 }, now);
 console.log("tax cured:", taxCured.status,
   "reportable", taxCured.reportableJurisdictions,
+  "audit chain valid:", engine.audit.verifyChain());
+
+// FATF Travel Rule gating: a complete above-threshold transfer whose
+// counterparty wallet sits two hops from a sanctioned address is held
+// for review with the exposure named; a clean one clears.
+const travelRule = new TravelRuleRegistry({
+  policy: { sunriseJurisdictions: ["KY"] },
+  vasps: [{ id: "vasp-de", jurisdiction: "DE", travelRuleCapable: true }],
+  audit: engine.audit,
+});
+const travelBase = {
+  customerId: "demo-person-1",
+  direction: "outbound" as const,
+  amount: 2500,
+  currency: "USD",
+  asset: "USDC",
+  counterparty: { type: "vasp" as const, walletAddress: "0xDemoCounterparty", vaspId: "vasp-de" },
+  originator: { name: "Anna Example", accountId: "acct-100", dateOfBirth: "1990-01-01" },
+  beneficiary: { name: "Ben Example", accountId: "acct-200" },
+};
+const travelHeld = travelRule.assessTransfer(
+  { ...travelBase, transferId: "demo-tx-1", exposure: [{ category: "sanctioned", hops: 2 }] },
+  now,
+);
+console.log("travel rule held:", travelHeld.decision,
+  "score", travelHeld.walletRiskScore, "reasons", travelHeld.reasonCodes);
+const travelClear = travelRule.assessTransfer(
+  { ...travelBase, transferId: "demo-tx-2" },
+  now,
+);
+console.log("travel rule clear:", travelClear.decision,
+  "applies", travelClear.travelRuleApplies,
   "audit chain valid:", engine.audit.verifyChain());
