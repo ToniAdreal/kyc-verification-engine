@@ -521,6 +521,20 @@ account is approved.
   attempt caps, and a lapsing validity window. Re-assessing a transfer
   id on the same facts returns the stored decision; different facts fail
   closed. Decisions audit by hashed wallet only, never party names.
+- **Dormant-account reactivation re-KYC** — `DormantAccountRegistry`
+  gates long-inactive accounts (365 days by default, exact boundary
+  included) before they transact again. Only customer-initiated
+  activity (login, outbound transfer, profile update) resets the
+  dormancy clock; inbound credits, interest, fees, and statements are
+  named non-qualifying. The first login or outbound attempt opens a
+  reactivation review requiring refresh KYC and full re-screening
+  (plus document renewal when the identity document expired meanwhile)
+  and yields a `dormant-reactivation` perpetual-KYC trigger. Outbound
+  limits are staged: zero until re-screening clears
+  (`REACTIVATION_REVIEW_PENDING`), a small staged daily limit while
+  refresh completes, then the standard limit, with the upgrade audited.
+  A screening hit escalates and grants no staged limit. Pending
+  reviews carry an SLA and overdue ones are named in the report.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -562,7 +576,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 381 behavior tests
+npm test        # 437 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -1050,7 +1064,39 @@ travelRule.assessTransfer({
 // travelRule.verifyOwnership(challenge.challengeId, signature, now);
 ```
 
+A dormant account must re-verify before money moves again, with limits
+staged while the review completes:
+
+```ts
+import { DormantAccountRegistry } from "kyc-verification-engine";
+
+const dormant = new DormantAccountRegistry();
+const t0 = new Date("2025-01-01T00:00:00Z");
+dormant.registerAccount(
+  { accountId: "acct-1", lastQualifyingActivityAt: t0, standardDailyOutboundLimit: 10_000 },
+  t0,
+);
+const now = new Date(t0.getTime() + 400 * 24 * 60 * 60 * 1000);
+dormant.authorizeOutbound("acct-1", 100, now);
+// -> { decision: "block", limitStage: "blocked", dailyOutboundLimit: 0,
+//      reasonCodes: ["REACTIVATION_REVIEW_PENDING"], review: { ... } }
+dormant.completeRequirement("acct-1", "full_rescreening", "passed", now);
+dormant.authorizeOutbound("acct-1", 500, now);
+// -> { decision: "allow", limitStage: "staged", dailyOutboundLimit: 500, usedToday: 500 }
+dormant.authorizeOutbound("acct-1", 1, now);
+// -> { decision: "block", reasonCodes: ["STAGED_LIMIT_EXCEEDED"], ... }
+dormant.completeRequirement("acct-1", "refresh_kyc", "passed", now);
+dormant.assess("acct-1", now);
+// -> { status: "active", limitStage: "standard", dailyOutboundLimit: 10000, ... }
+```
+
 ## Honest boundaries
+
+- Dormancy thresholds, reactivation SLAs, and staged limits are
+  **caller-configurable sample policy**, not any regulator's definition
+  of a dormant account. Refresh KYC and re-screening are performed by
+  the caller's existing flows; the registry records outcomes and
+  enforces the gate, and its state is in-memory.
 
 - Travel Rule blocked addresses, exposure signals, VASP capability, and
   sunrise jurisdictions are **caller-supplied sample data** — no
@@ -1226,7 +1272,7 @@ travelRule.assessTransfer({
 
 ## Tests
 
-381 behavior tests cover MRZ/ID check-digit verification and tamper
+437 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -1367,7 +1413,13 @@ blocked/direct-sanctioned rejection at any amount, indirect exposure
 hop distance and score decay, sunrise/incapable/unknown counterparty
 holds, unhosted ownership challenge expiry/attempts/validity lapse,
 transfer-id idempotency and changed-facts refusal, currency fail-closed,
-audit without party names or raw addresses), and full engine flows
+audit without party names or raw addresses), dormant-account reactivation (exact dormancy boundary,
+non-qualifying activity never resetting the clock, first-attempt
+review opening and outbound block, staged-limit ladder with exact
+limit admission, screening-hit escalation with no staged limit,
+expired-document renewal requirement, perpetual-KYC trigger
+composition, SLA overdue naming, audit without raw account ids), and
+full engine flows
 (approve / review / reject).
 
 MIT

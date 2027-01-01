@@ -32,3 +32,4 @@ export * from "./concentration.js";
 export * from "./pep-associates.js";
 export * from "./tax-residency.js";
 export * from "./travel-rule.js";
+export * from "./dormant.js";

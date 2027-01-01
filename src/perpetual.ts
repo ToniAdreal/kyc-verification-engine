@@ -37,7 +37,8 @@ export type PerpetualTriggerType =
   | "adverse-media-hit"
   | "jurisdiction-change"
   | "monitoring-alert"
-  | "device-change";
+  | "device-change"
+  | "dormant-reactivation";
 
 export const PERPETUAL_TRIGGER_TYPES: readonly PerpetualTriggerType[] = [
   "document-expiring",
@@ -45,6 +46,7 @@ export const PERPETUAL_TRIGGER_TYPES: readonly PerpetualTriggerType[] = [
   "jurisdiction-change",
   "monitoring-alert",
   "device-change",
+  "dormant-reactivation",
 ];
 
 /** Targeted = single-issue reviewer check; full = re-run verification. */
@@ -72,6 +74,7 @@ export const DEFAULT_PERPETUAL_POLICY: PerpetualPolicy = {
   "jurisdiction-change": { scope: "targeted", severity: "medium", slaHours: 48 },
   "monitoring-alert": { scope: "full", severity: "high", slaHours: 24 },
   "device-change": { scope: "targeted", severity: "low", slaHours: 168 },
+  "dormant-reactivation": { scope: "full", severity: "high", slaHours: 72 },
 };
 
 const SCOPES: readonly string[] = ["targeted", "full"];
