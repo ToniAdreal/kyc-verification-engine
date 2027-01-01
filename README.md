@@ -535,6 +535,25 @@ account is approved.
   refresh completes, then the standard limit, with the upgrade audited.
   A screening hit escalates and grants no staged limit. Pending
   reviews carry an SLA and overdue ones are named in the report.
+- **Correspondent-banking due diligence** — `CorrespondentBankingRegistry`
+  onboards respondent institutions that may clear for nested downstream
+  institutions. Every downstream clearer must be declared with its
+  nesting depth; clearing observed for an undeclared institution is
+  `UNDISCLOSED_NESTING` and blocks onboarding, and denying nested
+  clearing while listing nested institutions is a named inconsistency.
+  The due-diligence questionnaire (AML policy and sanctions-screening
+  attestations, shell-bank declarations, nested-clearing declaration,
+  nested-customer KYC attestation when nesting exists) names every
+  missing answer, false attestations block by name, and an affirmative
+  shell-bank answer rejects outright. Risk composes jurisdiction points
+  from the country-risk table (unknown fail-closed, prohibited
+  hard-rejected) with pinned per-institution and per-level nesting
+  points; depth at or beyond 2 (exact boundary) or a score of 60 or
+  more requires EDD evidence (senior approval, nested-clearing
+  verification, enhanced monitoring plan) before approval, and depth
+  beyond the maximum blocks. Approved relationships carry a periodic
+  review due date: at the due instant new business is restricted
+  (`CORRESPONDENT_REVIEW_OVERDUE`) until a review re-runs the gates.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -576,7 +595,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 437 behavior tests
+npm test        # 456 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -1090,7 +1109,62 @@ dormant.assess("acct-1", now);
 // -> { status: "active", limitStage: "standard", dailyOutboundLimit: 10000, ... }
 ```
 
+A respondent bank must declare every nested downstream clearer;
+undeclared clearing blocks onboarding, and deeper nesting needs EDD
+evidence before approval:
+
+```ts
+import { CorrespondentBankingRegistry } from "kyc-verification-engine";
+
+const correspondent = new CorrespondentBankingRegistry({
+  countryRiskTable: {
+    version: "cb-2026-01",
+    tiers: { DE: "standard", PA: "high", KP: "prohibited" },
+  },
+});
+const questionnaire = {
+  amlPolicyAttested: true,
+  sanctionsScreeningAttested: true,
+  isShellBank: false,
+  providesServicesToShellBanks: false,
+  nestedDownstreamClearing: true,
+  kycOnNestedCustomersAttested: true,
+};
+correspondent.onboard({
+  relationshipId: "rel-1",
+  respondentInstitutionId: "bank-de-1",
+  respondentJurisdiction: "DE",
+  respondentLicenseDeclared: true,
+  questionnaire,
+  declaredNested: [
+    { institutionId: "down-1", jurisdiction: "DE", depth: 1, licenseDeclared: true },
+    { institutionId: "down-2", jurisdiction: "DE", depth: 2, licenseDeclared: true },
+  ],
+  observedClearingInstitutionIds: ["down-1", "down-2"],
+}, now);
+// -> { status: "edd_required", score: 25,
+//      reasonCodes: ["EDD_EVIDENCE_PENDING", "NESTING_DEPTH_EDD"], ... }
+correspondent.onboard({
+  relationshipId: "rel-2",
+  respondentInstitutionId: "bank-de-2",
+  respondentJurisdiction: "DE",
+  respondentLicenseDeclared: true,
+  questionnaire: { ...questionnaire, nestedDownstreamClearing: false },
+  observedClearingInstitutionIds: ["shadow-1"],
+}, now);
+// -> { status: "blocked", reasonCodes: ["UNDISCLOSED_NESTING"],
+//      undisclosedNestedInstitutionIds: ["shadow-1"], ... }
+```
+
 ## Honest boundaries
+
+- Correspondent-banking questionnaire fields are **sample policy** in
+  the spirit of industry due-diligence questionnaires, not the
+  Wolfsberg CBDDQ text. Licence and jurisdiction signals are caller
+  declarations — no regulator register is checked and no payment
+  traffic is observed; observed clearing institutions are supplied by
+  the caller. Nesting points, depth thresholds, and review periods
+  are caller-configurable sample policy, and state is in-memory.
 
 - Dormancy thresholds, reactivation SLAs, and staged limits are
   **caller-configurable sample policy**, not any regulator's definition
@@ -1272,7 +1346,7 @@ dormant.assess("acct-1", now);
 
 ## Tests
 
-437 behavior tests cover MRZ/ID check-digit verification and tamper
+456 behavior tests cover MRZ/ID check-digit verification and tamper
 detection, duplicate-document / duplicate-person / velocity signals
 (including threshold-exact and window-edge cases, legitimate-reapplication
 resolution, and no-plaintext-fingerprint storage), watchlist version
@@ -1418,7 +1492,14 @@ non-qualifying activity never resetting the clock, first-attempt
 review opening and outbound block, staged-limit ladder with exact
 limit admission, screening-hit escalation with no staged limit,
 expired-document renewal requirement, perpetual-KYC trigger
-composition, SLA overdue naming, audit without raw account ids), and
+composition, SLA overdue naming, audit without raw account ids),
+correspondent-banking due diligence (undisclosed-nesting block with
+named institutions, questionnaire missing-field naming, shell-bank
+rejection, nesting-declaration inconsistency, exact EDD depth and
+score boundaries with evidence completion, depth-maximum block,
+jurisdiction composition with unknown fail-closed and prohibited
+rejection, review-overdue new-business restriction and periodic
+review reset, idempotent re-onboarding, hashed audit), and
 full engine flows
 (approve / review / reject).
 
