@@ -589,6 +589,30 @@ account is approved.
   age 10, 3-month credit file, 2-month address history, 1-month phone
   history, 10-day email domain, and a shared-device signal score 130
   raw (capped at 100) and block opening with every reason named.
+- **Mule-account pass-through detection** — `MuleAccountMonitor`
+  scores the conduit shape over a caller-supplied transaction window.
+  Debits are FIFO-matched against earlier credits: at least 80% of
+  inbound value matched out with an amount-weighted dwell of 24h or
+  less (exact boundaries fire) is `RAPID_PASS_THROUGH`; inbound above
+  3x the declared expected monthly turnover (exactly 3x passes) is
+  `HIGH_TURNOVER_VS_PROFILE`; a sub-90-day account receiving at least
+  the high-turnover floor is `NEW_ACCOUNT_HIGH_TURNOVER`; cash/crypto
+  debits within 24h after inbound totalling 50% or more of inbound is
+  `CASH_OUT_AFTER_INBOUND`; 3 or more credits in the [90%, 100%) band
+  below the reporting threshold, 10 or more distinct senders or
+  beneficiaries, and an 80%-round-amount pattern are each named.
+  Unsupplied profile, account age, counterparty, and channel signals
+  are listed in `missingSignals`, never treated as clean, and mixed
+  currencies fail closed (no FX rate is invented). Flags stack in a
+  fixed order with merged transaction-monitoring rule codes: score
+  30+ holds the account for case review, 60+ blocks outbound pending
+  a named reviewer release or confirm-mule disposition. Worked
+  example: ten senders credit 200,000 minor units each into a 12-day
+  account declaring 300,000 expected monthly turnover, and 1,900,000
+  leaves as cash six hours later — 95% pass-through at 6h dwell,
+  raw score 160 capped at 100, outbound blocked with every reason
+  named. A flag is a reason to review, not a finding that the holder
+  is a mule.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -630,7 +654,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 499 behavior tests
+npm test        # 518 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -1595,7 +1619,12 @@ name-similarity, thin-file, and history-depth boundaries, missing
 signals named, flag stacking with merged duplicate/device signals,
 step-up hold and block with reviewer release and confirm-synthetic
 dispositions, idempotent re-assessment, malformed fail-closed, hashed
-audit), and
+audit), mule-account pass-through detection (FIFO dwell matching with
+exact pass-through/profile/account-age boundaries, cash-out window,
+near-threshold inbound cluster, fan-in/fan-out, round-amount pattern,
+missing signals named, mixed-currency fail-closed, review hold and
+outbound block with reviewer release and confirm-mule dispositions,
+idempotent re-assessment, hashed audit), and
 full engine flows
 (approve / review / reject).
 
