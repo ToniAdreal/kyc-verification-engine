@@ -570,6 +570,25 @@ account is approved.
   reviewer releases it with a reason or confirms it suspicious.
   Re-assessing a trade on the same facts is idempotent; different
   facts fail closed, and malformed records are refused by name.
+- **Synthetic-identity consistency screening** — `SyntheticIdentityMonitor`
+  scores cross-field inconsistencies between the declared identity, the
+  document, and caller-supplied bureau-style history signals. A document
+  issued before the holder reached the minimum issuance age (default 16,
+  issued exactly on that birthday passes) is `DOB_ISSUANCE_MISMATCH`;
+  declared-vs-document name similarity below 80% (exact boundary
+  passes, token order and diacritics ignored) is
+  `NAME_DOCUMENT_MISMATCH`; a credit file younger than 24 months — or
+  explicitly reported absent — is `THIN_FILE_IDENTITY`, with shallow
+  address/phone history and young email domains named likewise.
+  Unsupplied signals are listed in `missingSignals`, never silently
+  treated as clean. Flags stack in a fixed order with merged duplicate
+  and shared-device signals: score 30+ holds account opening for
+  step-up verification, 60+ blocks opening until a named reviewer
+  releases it or confirms it synthetic. Worked example: "Jon Smyth"
+  against document "John Smith" (similarity 77.78%), document issued at
+  age 10, 3-month credit file, 2-month address history, 1-month phone
+  history, 10-day email domain, and a shared-device signal score 130
+  raw (capped at 100) and block opening with every reason named.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -611,7 +630,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 480 behavior tests
+npm test        # 499 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -1209,6 +1228,13 @@ trade.authorizePayment("trade-1");
 
 ## Honest boundaries
 
+- Synthetic-identity history signals (credit-file age, address and
+  phone history depth, email-domain age) are **caller-supplied sample
+  fields** — no credit bureau, identity database, or document registry
+  is queried, and the thresholds and flag points are sample policy,
+  not a validated fraud model. A flag is a reason to verify harder,
+  not a finding that an identity is synthetic. State is in-memory.
+
 - Trade-finance reference prices, deviation thresholds, tolerances,
   and flag points are **caller-supplied sample policy**. No customs
   database, price index, carrier, or bank record is checked — invoice,
@@ -1564,6 +1590,12 @@ idempotent re-assessment, document mismatches, currency mismatch
 without invented FX, flag stacking with merged monitoring signals,
 reviewer release and confirm-suspicious dispositions, malformed
 fail-closed, hashed audit), and
+synthetic-identity consistency screening (exact issuance-age,
+name-similarity, thin-file, and history-depth boundaries, missing
+signals named, flag stacking with merged duplicate/device signals,
+step-up hold and block with reviewer release and confirm-synthetic
+dispositions, idempotent re-assessment, malformed fail-closed, hashed
+audit), and
 full engine flows
 (approve / review / reject).
 
