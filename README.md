@@ -554,6 +554,22 @@ account is approved.
   beyond the maximum blocks. Approved relationships carry a periodic
   review due date: at the due instant new business is restricted
   (`CORRESPONDENT_REVIEW_OVERDUE`) until a review re-runs the gates.
+- **Trade-based money-laundering screening** — `TradeFinanceMonitor`
+  cross-matches the invoice, shipment, and payment records of one
+  trade. Unit price deviating from the caller-supplied reference
+  price by 20% or more (exact boundary included) is `OVER_INVOICING`
+  or `UNDER_INVOICING`; payment with no shipment record is
+  `PHANTOM_SHIPMENT`; a payer other than the buyer is
+  `THIRD_PARTY_PAYMENT`; the same seller reusing an invoice number on
+  a later trade is `DUPLICATE_INVOICE`. Declared-total, shipped-
+  quantity, and payment-amount mismatches and currency mismatch are
+  each named (amounts are never compared across currencies — no FX
+  rate is invented). Flags carry pinned points and stack with merged
+  transaction-monitoring signals in a fixed order: score 30+ holds
+  the trade for case review, 60+ blocks payment until a named
+  reviewer releases it with a reason or confirms it suspicious.
+  Re-assessing a trade on the same facts is idempotent; different
+  facts fail closed, and malformed records are refused by name.
 - **Risk scoring** — multi-signal weighted scoring (document validity,
   expiry, screening score, age, declared-vs-document name and DOB
   consistency) producing `low` / `medium` / `high` bands where every point
@@ -595,7 +611,7 @@ account is approved.
 
 ```bash
 npm install
-npm test        # 456 behavior tests
+npm test        # 480 behavior tests
 npm run demo    # end-to-end verification of the ICAO specimen passport
 ```
 
@@ -1156,7 +1172,49 @@ correspondent.onboard({
 //      undisclosedNestedInstitutionIds: ["shadow-1"], ... }
 ```
 
+
+Invoice, shipment, and payment records that disagree are named flag
+by flag, and stacked flags block payment until a reviewer disposes:
+
+```ts
+import { TradeFinanceMonitor } from "kyc-verification-engine";
+
+const trade = new TradeFinanceMonitor();
+trade.assess({
+  tradeId: "trade-1",
+  buyerId: "buyer-1",
+  sellerId: "seller-1",
+  invoice: {
+    invoiceNumber: "INV-100", currency: "USD", quantity: 100,
+    unitPriceMinor: 1500, referenceUnitPriceMinor: 1000,
+  },
+  shipment: null,
+  payment: {
+    paymentId: "pay-1", payerId: "third-party",
+    amountMinor: 150_000, currency: "USD",
+  },
+});
+// -> { decision: "block_payment", score: 95,
+//      reasonCodes: ["OVER_INVOICING", "PHANTOM_SHIPMENT",
+//                    "THIRD_PARTY_PAYMENT"], ... }
+trade.authorizePayment("trade-1");
+// -> { decision: "block", reasonCodes: [ ...same flags ] }
+trade.dispose("trade-1", {
+  action: "release", reviewerId: "rev-1",
+  reason: "bill of lading verified",
+});
+trade.authorizePayment("trade-1");
+// -> { decision: "allow", reasonCodes: ["MANUAL_RELEASE"] }
+```
+
 ## Honest boundaries
+
+- Trade-finance reference prices, deviation thresholds, tolerances,
+  and flag points are **caller-supplied sample policy**. No customs
+  database, price index, carrier, or bank record is checked — invoice,
+  shipment, and payment records come from the caller, quantities are
+  integer units, and a flag is a reason to review, not a finding of
+  laundering. State is in-memory.
 
 - Correspondent-banking questionnaire fields are **sample policy** in
   the spirit of industry due-diligence questionnaires, not the
@@ -1499,7 +1557,13 @@ rejection, nesting-declaration inconsistency, exact EDD depth and
 score boundaries with evidence completion, depth-maximum block,
 jurisdiction composition with unknown fail-closed and prohibited
 rejection, review-overdue new-business restriction and periodic
-review reset, idempotent re-onboarding, hashed audit), and
+review reset, idempotent re-onboarding, hashed audit), trade-based
+money-laundering screening (exact price-deviation boundary,
+phantom shipment, third-party payment, duplicate invoice reuse with
+idempotent re-assessment, document mismatches, currency mismatch
+without invented FX, flag stacking with merged monitoring signals,
+reviewer release and confirm-suspicious dispositions, malformed
+fail-closed, hashed audit), and
 full engine flows
 (approve / review / reject).
 
